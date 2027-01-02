@@ -1,0 +1,76 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/pixel/format"
+
+import {
+  "graft-contrib/image/core",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct PngCodec {
+}
+pub fn PngCodec::decode_with(Self, Bytes, PngOptions) -> @core.Image raise @core.ImageError
+pub fn PngCodec::encode_with(Self, @core.Image, PngOptions) -> Bytes raise @core.ImageError
+pub fn PngCodec::format_tag(Self) -> @core.ImageFormat
+pub fn PngCodec::inspect_header(Self, Bytes) -> PngHeader raise @core.ImageError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PngHeader {
+  width : Int32
+  height : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PngOptions {
+  compress : Bool
+  worker_local : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PpmCodec {
+}
+pub fn PpmCodec::decode_with(Self, Bytes, PpmOptions) -> @core.Image raise @core.ImageError
+pub fn PpmCodec::encode_with(Self, @core.Image, PpmOptions) -> Bytes raise @core.ImageError
+pub fn PpmCodec::format_tag(Self) -> @core.ImageFormat
+pub fn PpmCodec::inspect_header(Self, Bytes) -> PpmHeader raise @core.ImageError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PpmHeader {
+  width : Int32
+  height : Int32
+  maxval : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PpmOptions {
+  maxval : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QoiCodec {
+}
+pub fn QoiCodec::decode_with(Self, Bytes, QoiOptions) -> @core.Image raise @core.ImageError
+pub fn QoiCodec::encode_with(Self, @core.Image, QoiOptions) -> Bytes raise @core.ImageError
+pub fn QoiCodec::format_tag(Self) -> @core.ImageFormat
+pub fn QoiCodec::inspect_header(Self, Bytes) -> QoiHeader raise @core.ImageError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QoiHeader {
+  width : Int32
+  height : Int32
+  channels : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QoiOptions {
+  preserve_alpha : Bool
+}
+
+// Type aliases
+
+// Traits

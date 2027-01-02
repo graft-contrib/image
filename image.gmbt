@@ -1,0 +1,156 @@
+///|
+pub using @core {
+  type PixelFormat,
+  type ImageFormat,
+  type ImageError,
+  type Image,
+  detect_format,
+  normalize_shm_to_bgra,
+}
+
+///|
+pub using @ops {
+  type ResizeFilter,
+  type FitMode,
+  type DitherMode,
+  type IndexedImage,
+}
+
+///|
+fn parse_ppm_token(data : Bytes, start : Int32) -> #(
+  val : Int32,
+  next : Int32,
+)? {
+  let n = data.length()
+  let mut i = start
+  while i < n {
+    let b = data[i]
+    if b == b'#' {
+      while i < n && data[i] != b'\n' {
+        i += 1
+      }
+    } else if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i >= n {
+    return None
+  }
+  let mut val : Int64 = 0L
+  let mut saw = false
+  while i < n {
+    let b = data[i].to_int()
+    if b >= '0'.to_int() && b <= '9'.to_int() {
+      val = val * 10L + (b - '0'.to_int()).to_int64()
+      if val > 0x7FFF_FFFFL {
+        return None
+      }
+      saw = true
+      i += 1
+    } else {
+      break
+    }
+  }
+  if !saw { None } else { Some(#(val = val.to_int(), next = i)) }
+}
+
+///|
+fn decode_ppm_p6(data : Bytes) -> Image raise ImageError {
+  guard data[:] is [b'P', b'6', ..] && data.length() >= 9 else {
+    raise @core.ImageError::invalid_header("not a PPM P6 image")
+  }
+  guard parse_ppm_token(data, 2) is Some(wt) else {
+    raise @core.ImageError::invalid_header("missing PPM width")
+  }
+  guard parse_ppm_token(data, wt.next) is Some(ht) else {
+    raise @core.ImageError::invalid_header("missing PPM height")
+  }
+  guard parse_ppm_token(data, ht.next) is Some(mt) else {
+    raise @core.ImageError::invalid_header("missing PPM maxval")
+  }
+  let w = wt.val
+  let h = ht.val
+  guard mt.val == 255 && w > 0 && h > 0 else {
+    raise @core.ImageError::unsupported("unsupported PPM dimensions/maxval")
+  }
+  let pix_start = mt.next + 1
+  let total64 = w.to_int64() * h.to_int64()
+  let expected64 = total64 * 3L
+  let rgba64 = total64 * 4L
+  guard expected64 > 0L &&
+    expected64 <= 0x7FFF_FFFFL &&
+    rgba64 > 0L &&
+    rgba64 <= 0x7FFF_FFFFL else {
+    raise @core.ImageError::invalid_header("PPM dimensions overflow")
+  }
+  guard pix_start.to_int64() + expected64 <= data.length().to_int64() else {
+    raise @core.ImageError::corrupt_data("truncated PPM pixel data")
+  }
+  let out = FixedArray::make(rgba64.to_int(), b'\xFF')
+  let total = total64.to_int()
+  for i in 0..<total {
+    let s = pix_start + i * 3
+    let d = i * 4
+    out[d] = data[s]
+    out[d + 1] = data[s + 1]
+    out[d + 2] = data[s + 2]
+    out[d + 3] = b'\xFF'
+  }
+  { width: w, height: h, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+fn encode_ppm_p6(img : Image) -> Bytes {
+  let rgb = img.to_rgb8()
+  let header = @fmt.format!("P6\n{} {}\n255\n", rgb.width, rgb.height)
+  let buf = Buffer(capacity=header.length() + rgb.data.length())
+  for ch in header {
+    buf.write_byte(ch.to_int().to_byte())
+  }
+  buf.write_bytesview(rgb.data[:])
+  buf.to_bytes()
+}
+
+///|
+// Generated magic-sniffed `decode` and `decode_local` dispatchers via
+// `graft/vm` macro.
+const CodecDispatch = @img_gen.codec_dispatch! {
+  decode: @png.decode;
+  decode_local: @png.decode_local;
+}
+
+///|
+/// Encodes an `Image` into `format` (`PNG`, `QOI`, `PPM P6`).
+pub fn encode(img : Image, format : ImageFormat) -> Bytes raise ImageError {
+  match format {
+    Png => @png.encode(img)
+    Qoi => @qoi.encode(img)
+    Ppm => encode_ppm_p6(img)
+    other =>
+      raise @core.ImageError::unsupported(
+        "encoding not supported for \{Repr(other)}",
+      )
+  }
+}
+
+///|
+/// Reads `(width, height)` from image headers without decoding full pixel buffers.
+pub fn decode_dimensions(data : Bytes) -> (Int32, Int32)? {
+  match @core.detect_format(data) {
+    Png => @png.read_dimensions(data)
+    Jpeg => @jpeg.read_dimensions(data)
+    Qoi => @qoi.read_dimensions(data)
+    Ppm =>
+      match parse_ppm_token(data, 2) {
+        Some(wt) =>
+          match parse_ppm_token(data, wt.next) {
+            Some(ht) if wt.val > 0 && ht.val > 0 => Some((wt.val, ht.val))
+            _ => None
+          }
+        None => None
+      }
+    _ => None
+  }
+}

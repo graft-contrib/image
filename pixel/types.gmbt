@@ -1,0 +1,662 @@
+///|
+/// Compile-time pixel format markers, Match Types, dimension/budget contracts,
+/// ambient `using`/`given` capabilities, and `TypedImage[Fmt]` wrapper.
+
+///|
+/// Straight-alpha 8-bit RGBA format (`4` channels: `r`, `g`, `b`, `a`).
+#derive(Eq, Debug)
+pub(all) struct Rgba8 {}
+
+///|
+pub fn Rgba8::channels(_self : Rgba8) -> Int32 {
+  4
+}
+
+///|
+pub fn Rgba8::bytes_per_pixel(_self : Rgba8) -> Int32 {
+  4
+}
+
+///|
+pub fn Rgba8::has_alpha(_self : Rgba8) -> Bool {
+  true
+}
+
+///|
+pub fn Rgba8::is_premultiplied(_self : Rgba8) -> Bool {
+  false
+}
+
+///|
+pub fn Rgba8::zero_sample(_self : Rgba8) -> Byte {
+  b'\x00'
+}
+
+///|
+pub fn Rgba8::zero_row(_self : Rgba8) -> #(
+  r : Byte,
+  g : Byte,
+  b : Byte,
+  a : Byte,
+) {
+  #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\x00')
+}
+
+///|
+/// Packed 8-bit RGB format (`3` channels: `r`, `g`, `b`).
+#derive(Eq, Debug)
+pub(all) struct Rgb8 {}
+
+///|
+pub fn Rgb8::channels(_self : Rgb8) -> Int32 {
+  3
+}
+
+///|
+pub fn Rgb8::bytes_per_pixel(_self : Rgb8) -> Int32 {
+  3
+}
+
+///|
+pub fn Rgb8::has_alpha(_self : Rgb8) -> Bool {
+  false
+}
+
+///|
+pub fn Rgb8::is_premultiplied(_self : Rgb8) -> Bool {
+  false
+}
+
+///|
+pub fn Rgb8::zero_sample(_self : Rgb8) -> Byte {
+  b'\x00'
+}
+
+///|
+pub fn Rgb8::zero_row(_self : Rgb8) -> #(r : Byte, g : Byte, b : Byte) {
+  #(r = b'\x00', g = b'\x00', b = b'\x00')
+}
+
+///|
+/// 8-bit perceptual grayscale format (`1` channel: `l`).
+#derive(Eq, Debug)
+pub(all) struct Gray8 {}
+
+///|
+pub fn Gray8::channels(_self : Gray8) -> Int32 {
+  1
+}
+
+///|
+pub fn Gray8::bytes_per_pixel(_self : Gray8) -> Int32 {
+  1
+}
+
+///|
+pub fn Gray8::has_alpha(_self : Gray8) -> Bool {
+  false
+}
+
+///|
+pub fn Gray8::is_premultiplied(_self : Gray8) -> Bool {
+  false
+}
+
+///|
+pub fn Gray8::zero_sample(_self : Gray8) -> Byte {
+  b'\x00'
+}
+
+///|
+pub fn Gray8::zero_row(_self : Gray8) -> #(l : Byte) {
+  #(l = b'\x00')
+}
+
+///|
+/// Linear/HDR 32-bit IEEE 754 float RGBA format (`4` channels: `r`, `g`, `b`, `a`).
+#derive(Eq, Debug)
+pub(all) struct RgbaF32 {}
+
+///|
+pub fn RgbaF32::channels(_self : RgbaF32) -> Int32 {
+  4
+}
+
+///|
+pub fn RgbaF32::bytes_per_pixel(_self : RgbaF32) -> Int32 {
+  16
+}
+
+///|
+pub fn RgbaF32::has_alpha(_self : RgbaF32) -> Bool {
+  true
+}
+
+///|
+pub fn RgbaF32::is_premultiplied(_self : RgbaF32) -> Bool {
+  false
+}
+
+///|
+pub fn RgbaF32::zero_sample(_self : RgbaF32) -> Float {
+  0.0F
+}
+
+///|
+pub fn RgbaF32::zero_row(_self : RgbaF32) -> #(
+  r : Float,
+  g : Float,
+  b : Float,
+  a : Float,
+) {
+  #(r = 0.0F, g = 0.0F, b = 0.0F, a = 0.0F)
+}
+
+///|
+/// Premultiplied-alpha 8-bit RGBA format (`4` channels: `r`, `g`, `b`, `a`).
+#derive(Eq, Debug)
+pub(all) struct PremulRgba8 {}
+
+///|
+pub fn PremulRgba8::channels(_self : PremulRgba8) -> Int32 {
+  4
+}
+
+///|
+pub fn PremulRgba8::bytes_per_pixel(_self : PremulRgba8) -> Int32 {
+  4
+}
+
+///|
+pub fn PremulRgba8::has_alpha(_self : PremulRgba8) -> Bool {
+  true
+}
+
+///|
+pub fn PremulRgba8::is_premultiplied(_self : PremulRgba8) -> Bool {
+  true
+}
+
+///|
+pub fn PremulRgba8::zero_sample(_self : PremulRgba8) -> Byte {
+  b'\x00'
+}
+
+///|
+pub fn PremulRgba8::zero_row(_self : PremulRgba8) -> #(
+  r : Byte,
+  g : Byte,
+  b : Byte,
+  a : Byte,
+) {
+  #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\x00')
+}
+
+///|
+/// Compile-time channel-arity constants for every supported pixel format.
+pub const RGBA8_CHANNELS : Int32 = 4
+
+///|
+pub const RGB8_CHANNELS : Int32 = 3
+
+///|
+pub const GRAY8_CHANNELS : Int32 = 1
+
+///|
+pub const RGBAF32_CHANNELS : Int32 = 4
+
+///|
+pub const PREMUL_RGBA8_CHANNELS : Int32 = 4
+
+///|
+/// Ambient border handling mode threaded via `using (border : BorderMode)`.
+#derive(Eq, Debug)
+pub(all) enum BorderMode {
+  Clamp
+  Wrap
+  Mirror
+}
+
+///|
+/// Ambient resampling filter threaded via `using (filter : ResampleFilter)`.
+#derive(Eq, Debug)
+pub(all) enum ResampleFilter {
+  Nearest
+  Bilinear
+  Area
+  CatmullRom
+  Lanczos3
+}
+
+///|
+/// Porter-Duff / compositing blend mode for `blend_with`.
+#derive(Eq, Debug)
+pub(all) enum BlendMode {
+  Normal
+  Multiply
+  Screen
+  Overlay
+  Additive
+}
+
+///|
+/// Separable and 2D convolution kernels verified statically by `convolve[Fmt, const R]`.
+#derive(Eq, Debug)
+pub(all) enum KernelKind {
+  Box
+  Gaussian
+  SobelX
+  SobelY
+  Sharpen
+}
+
+///|
+/// Ambient decode safety limits threaded via `using (budget : DecodeBudget)`.
+#derive(Eq, Debug)
+pub(all) struct DecodeBudget {
+  max_width : Int32
+  max_height : Int32
+  max_pixels : Int64
+  max_bytes : Int64
+}
+
+///|
+/// Default generous decode budget (`16384 x 16384`, `64M` pixels, `256 MiB`).
+pub fn DecodeBudget::standard() -> DecodeBudget {
+  {
+    max_width: 16384,
+    max_height: 16384,
+    max_pixels: 67_108_864L,
+    max_bytes: 268_435_456L,
+  }
+}
+
+///|
+/// Constructs a custom decode budget from explicit width, height, and byte caps.
+pub fn DecodeBudget::limited(
+  max_width : Int32,
+  max_height : Int32,
+  max_bytes : Int64,
+) -> DecodeBudget {
+  let max_pixels = max_width.to_int64() * max_height.to_int64()
+  { max_width, max_height, max_pixels, max_bytes, }
+}
+
+///|
+/// Ambient transfer function color space threaded via `using (space : ColorSpace)`.
+#derive(Eq, Debug)
+pub(all) enum ColorSpace {
+  Srgb
+  Linear
+}
+
+///|
+/// Compile-time Match Type mapping any pixel format marker `Fmt` to its sample type.
+pub type SampleOf[Fmt] = match Fmt {
+  Rgba8 => Byte
+  Rgb8 => Byte
+  Gray8 => Byte
+  RgbaF32 => Float
+  PremulRgba8 => Byte
+  Other => CompileError["image/pixel: unsupported PixelFormat for SampleOf: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping any pixel format marker `Fmt` to its typed
+/// `NamedTuple` channel view.
+pub type RowOf[Fmt] = match Fmt {
+  Rgba8 => #(r : Byte, g : Byte, b : Byte, a : Byte)
+  Rgb8 => #(r : Byte, g : Byte, b : Byte)
+  Gray8 => #(l : Byte)
+  RgbaF32 => #(r : Float, g : Float, b : Float, a : Float)
+  PremulRgba8 => #(r : Byte, g : Byte, b : Byte, a : Byte)
+  Other => CompileError["image/pixel: unsupported PixelFormat for RowOf: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping any pixel format marker `Fmt` to its channel arity.
+pub type ChannelsOf[Fmt] = match Fmt {
+  Rgba8 => 4
+  Rgb8 => 3
+  Gray8 => 1
+  RgbaF32 => 4
+  PremulRgba8 => 4
+  Other => CompileError["image/pixel: unsupported PixelFormat for ChannelsOf: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping any pixel format marker `Fmt` to its byte stride.
+pub type BytesPerPixel[Fmt] = match Fmt {
+  Rgba8 => 4
+  Rgb8 => 3
+  Gray8 => 1
+  RgbaF32 => 16
+  PremulRgba8 => 4
+  Other => CompileError["image/pixel: unsupported PixelFormat for BytesPerPixel: ", Other]
+}
+
+///|
+/// Compile-time Match Type indicating whether pixel format `Fmt` carries an alpha channel.
+pub type HasAlpha[Fmt] = match Fmt {
+  Rgba8 => true
+  Rgb8 => false
+  Gray8 => false
+  RgbaF32 => true
+  PremulRgba8 => true
+  Other => CompileError["image/pixel: unsupported PixelFormat for HasAlpha: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping a convolution radius `const R` to its odd
+/// kernel diameter `2 * R + 1` (validating `1 <= R <= 3`).
+pub type KernelDiameter[const R : Int] = match R {
+  1 => 3
+  2 => 5
+  3 => 7
+  Other => CompileError["image/pixel: convolution radius R must be 1, 2, or 3, got ", Other]
+}
+
+///|
+/// Compile-time Match Type validating positive raster dimensions `(W, H)` within
+/// the static 64M-pixel ceiling, evaluating to `W * H` or a `CompileError`.
+pub type CheckDims[const W : Int, const H : Int] = match W <= 0 {
+  true => CompileError["image/pixel: width must be > 0, got ", W]
+  false => match H <= 0 {
+    true => CompileError["image/pixel: height must be > 0, got ", H]
+    false => match W * H > 67108864 {
+      true => CompileError["image/pixel: dimensions exceed 64M pixel limit, got ", W * H]
+      false => W * H
+    }
+  }
+}
+
+///|
+/// Compile-time Match Type computing the exact byte buffer size for a
+/// statically dimensioned `W x H` image of format `Fmt`.
+pub type StaticBufferBytes[Fmt, const W : Int, const H : Int] = CheckDims[W, H] * BytesPerPixel[Fmt]
+
+///|
+/// Phantom-typed raster image whose pixel layout `Fmt` is enforced statically
+/// at compile time with zero runtime format-tag overhead.
+#derive(Eq, Debug)
+pub struct TypedImage[Fmt] {
+  width : Int32
+  height : Int32
+  data : Bytes
+  priv _marker : Fmt?
+}
+
+///|
+fn[Fmt] TypedImage::from_raw(
+  width : Int32,
+  height : Int32,
+  data : Bytes,
+) -> TypedImage[Fmt] {
+  { width, height, data, _marker: None, }
+}
+
+///|
+pub fn[Fmt] TypedImage::width(self : TypedImage[Fmt]) -> Int32 {
+  self.width
+}
+
+///|
+pub fn[Fmt] TypedImage::height(self : TypedImage[Fmt]) -> Int32 {
+  self.height
+}
+
+///|
+pub fn[Fmt] TypedImage::data(self : TypedImage[Fmt]) -> Bytes {
+  self.data
+}
+
+///|
+#doc(hidden)
+pub fn resolve_coord_with(
+  coord : Int32,
+  limit : Int32,
+  border : BorderMode,
+) -> Int32 {
+  if limit <= 1 {
+    return 0
+  }
+  if coord >= 0 && coord < limit {
+    return coord
+  }
+  match border {
+    Clamp => if coord < 0 { 0 } else { limit - 1 }
+    Wrap => {
+      let m = coord % limit
+      if m < 0 { m + limit } else { m }
+    }
+    Mirror => {
+      let max_i64 = (limit - 1).to_int64()
+      let period = 2L * max_i64
+      let m = (coord.to_int64() % period + period) % period
+      if m > max_i64 {
+        (period - m).to_int()
+      } else {
+        m.to_int()
+      }
+    }
+  }
+}
+
+///|
+/// Resolves an out-of-bounds pixel coordinate according to the ambient
+/// `using (border : BorderMode)` capability.
+pub fn resolve_coord(coord : Int32, limit : Int32) using (
+  border : BorderMode,
+) -> Int32 {
+  resolve_coord_with(coord, limit, border)
+}
+
+///|
+/// Validates `(width, height, bpp)` against the ambient `using (budget : DecodeBudget)`.
+pub fn check_budget(width : Int32, height : Int32, bpp : Int32) using (
+  budget : DecodeBudget,
+) -> Int32 raise @core.ImageError {
+  if width <= 0 || height <= 0 || bpp <= 0 {
+    raise @core.ImageError::invalid_dimensions(
+      "invalid image dimensions \{width}x\{height}",
+    )
+  }
+  if width > budget.max_width || height > budget.max_height {
+    raise @core.ImageError::invalid_dimensions(
+      "dimensions \{width}x\{height} exceed budget \{budget.max_width}x\{budget.max_height}",
+    )
+  }
+  let pixels64 = width.to_int64() * height.to_int64()
+  if pixels64 <= 0L || pixels64 > budget.max_pixels {
+    raise @core.ImageError::invalid_dimensions(
+      "pixel count \{pixels64} exceeds budget \{budget.max_pixels}",
+    )
+  }
+  let bytes64 = pixels64 * bpp.to_int64()
+  if bytes64 <= 0L || bytes64 > budget.max_bytes || bytes64 > 0x7FFF_FFFFL {
+    raise @core.ImageError::invalid_dimensions(
+      "byte size \{bytes64} exceeds budget \{budget.max_bytes}",
+    )
+  }
+  bytes64.to_int()
+}
+
+///|
+/// Converts a normalized `[0.0, 1.0]` channel sample into linear light using
+/// the ambient `using (space : ColorSpace)` capability.
+pub fn channel_to_linear(v : Double) using (space : ColorSpace) -> Double {
+  let c = clamp_unit_f64(v)
+  match space {
+    Linear => c
+    Srgb =>
+      if c <= 0.04045 { c / 12.92 } else { @math.pow((c + 0.055) / 1.055, 2.4) }
+  }
+}
+
+///|
+/// Encodes a linear-light `[0.0, 1.0]` channel sample into the ambient
+/// `using (space : ColorSpace)` transfer curve.
+pub fn channel_from_linear(v : Double) using (space : ColorSpace) -> Double {
+  let c = clamp_unit_f64(v)
+  match space {
+    Linear => c
+    Srgb =>
+      if c <= 0.0031308 {
+        c * 12.92
+      } else {
+        1.055 * @math.pow(c, 1.0 / 2.4) - 0.055
+      }
+  }
+}
+
+///|
+/// Compile-time channel count for pixel format `Fmt` (zero dictionary overhead).
+#graft.monomorph
+pub fn[Fmt] channels_of() -> Int32 {
+  #inline match ChannelsOf[Fmt] {
+    4 => 4
+    3 => 3
+    1 => 1
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::channels_of: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Returns the zero sample value for pixel format `Fmt` with static type `SampleOf[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] zero_sample_of() -> SampleOf[Fmt] {
+  #inline match Fmt {
+    Rgba8 => b'\x00'
+    Rgb8 => b'\x00'
+    Gray8 => b'\x00'
+    RgbaF32 => 0.0F
+    PremulRgba8 => b'\x00'
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::zero_sample_of: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Computes channel arity directly from the Match Type `ChannelsOf[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] channel_count_from_type() -> Int32 {
+  #inline match ChannelsOf[Fmt] {
+    4 => 4
+    3 => 3
+    1 => 1
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::channel_count_from_type: unsupported ChannelsOf[Fmt]",
+      )
+  }
+}
+
+///|
+/// Compile-time byte stride per pixel resolved through `BytesPerPixel[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] bytes_per_pixel_of() -> Int32 {
+  #inline match BytesPerPixel[Fmt] {
+    4 => 4
+    3 => 3
+    1 => 1
+    16 => 16
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::bytes_per_pixel_of: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Compile-time alpha channel presence resolved through `HasAlpha[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] has_alpha_of() -> Bool {
+  #inline match HasAlpha[Fmt] {
+    true => true
+    false => false
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::has_alpha_of: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Statically verifies at compile time that `TypedImage[Fmt]` has exactly
+/// `CHANNELS` channels; rejects mismatches at compile time.
+#graft.monomorph
+pub fn[Fmt, const CHANNELS : Int] assert_channels(
+  img : TypedImage[Fmt],
+) -> TypedImage[Fmt] {
+  #inline match (Fmt, CHANNELS) {
+    (Rgba8, 4) => img
+    (Rgb8, 3) => img
+    (Gray8, 1) => img
+    (RgbaF32, 4) => img
+    (PremulRgba8, 4) => img
+    (_, _) =>
+      @graft.compile_error!(
+        "image/pixel::assert_channels: pixel format channel arity does not match const CHANNELS",
+      )
+  }
+}
+
+///|
+/// Compile-time validated convolution kernel diameter (`2 * RADIUS + 1`) resolved
+/// through the Match Type `KernelDiameter[RADIUS]` for `RADIUS` in `1..=3`.
+#graft.monomorph
+pub fn[const RADIUS : Int] kernel_size() -> Int32 {
+  #inline match KernelDiameter[RADIUS] {
+    3 => 3
+    5 => 5
+    7 => 7
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::kernel_size: const RADIUS must be 1, 2, or 3 (3x3, 5x5, or 7x7)",
+      )
+  }
+}
+
+///|
+/// Compile-time validated static byte buffer size via `StaticBufferBytes[Fmt, W, H]`.
+#graft.monomorph
+pub fn[Fmt, const W : Int, const H : Int] static_buffer_bytes() -> Int32 {
+  @tuple.const_int[StaticBufferBytes[Fmt, W, H]]()
+}
+
+///|
+/// Validates both at compile time (`CheckDims[W, H]`) and runtime that `img`
+/// has exact dimensions `W x H`.
+#graft.monomorph
+pub fn[Fmt, const W : Int, const H : Int] assert_dims(
+  img : TypedImage[Fmt],
+) -> TypedImage[Fmt] raise @core.ImageError {
+  let _ = @tuple.const_int[CheckDims[W, H]]()
+  assert_dims_raw(
+    img.width,
+    img.height,
+    @tuple.const_int[W](),
+    @tuple.const_int[H](),
+  )
+  img
+}
+
+///|
+#doc(hidden)
+pub fn assert_dims_raw(
+  actual_w : Int32,
+  actual_h : Int32,
+  expected_w : Int32,
+  expected_h : Int32,
+) -> Unit raise @core.ImageError {
+  if actual_w != expected_w || actual_h != expected_h {
+    raise @core.ImageError::invalid_dimensions(
+      "expected \{expected_w}x\{expected_h}, got \{actual_w}x\{actual_h}",
+    )
+  }
+}

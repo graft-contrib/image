@@ -1,0 +1,5 @@
+import {
+  "graft-contrib/image/core",
+}
+
+pkgtype(kind: "library")

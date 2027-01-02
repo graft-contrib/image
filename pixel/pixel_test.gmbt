@@ -1,0 +1,506 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct HdrPixel {
+  r : Float
+  g : Float
+  b : Float
+}
+
+///|
+fn approx_eq(a : Double, b : Double, eps : Double) -> Bool {
+  (a - b).abs() <= eps
+}
+
+///|
+test "pixel: const channel arity, kernel diameter, and format conversions across all 5 formats" {
+  assert_eq(@pixel.channels_of[@pixel.Rgba8](), 4)
+  assert_eq(@pixel.channels_of[@pixel.Rgb8](), 3)
+  assert_eq(@pixel.channels_of[@pixel.Gray8](), 1)
+  assert_eq(@pixel.channels_of[@pixel.RgbaF32](), 4)
+  assert_eq(@pixel.channels_of[@pixel.PremulRgba8](), 4)
+  assert_eq(@pixel.bytes_per_pixel_of[@pixel.Rgba8](), 4)
+  assert_eq(@pixel.bytes_per_pixel_of[@pixel.Rgb8](), 3)
+  assert_eq(@pixel.bytes_per_pixel_of[@pixel.Gray8](), 1)
+  assert_eq(@pixel.bytes_per_pixel_of[@pixel.RgbaF32](), 16)
+  assert_eq(@pixel.bytes_per_pixel_of[@pixel.PremulRgba8](), 4)
+  assert_eq(@pixel.kernel_size[1](), 3)
+  assert_eq(@pixel.kernel_size[2](), 5)
+  assert_eq(@pixel.kernel_size[3](), 7)
+
+  // Match Types: SampleOf[Fmt], ChannelsOf[Fmt], KernelDiameter[R]
+  let z_rgba : @pixel.SampleOf[@pixel.Rgba8] = @pixel.zero_sample_of[@pixel.Rgba8]()
+  let z_gray : @pixel.SampleOf[@pixel.Gray8] = @pixel.zero_sample_of[@pixel.Gray8]()
+  let z_f32 : @pixel.SampleOf[@pixel.RgbaF32] = @pixel.zero_sample_of[@pixel.RgbaF32]()
+  assert_eq(z_rgba, b'\x00')
+  assert_eq(z_gray, b'\x00')
+  assert_eq(z_f32, 0.0F)
+  assert_eq(@pixel.channel_count_from_type[@pixel.Rgba8](), 4)
+  assert_eq(@pixel.channel_count_from_type[@pixel.Rgb8](), 3)
+  assert_eq(@pixel.channel_count_from_type[@pixel.Gray8](), 1)
+  assert_eq(@pixel.channel_count_from_type[@pixel.RgbaF32](), 4)
+  assert_eq(@pixel.channel_count_from_type[@pixel.PremulRgba8](), 4)
+
+  // Construct TypedImage[Rgba8], assert const CHANNELS = 4, and convert across all 5 formats
+  let img = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\xC8', g = b'\x64', b = b'\x32', a = b'\x80'),
+  )
+  let checked = @pixel.assert_channels[@pixel.Rgba8, 4](img)
+  let px = @pixel.get_pixel[@pixel.Rgba8](checked, 0, 0)
+  assert_eq(px.r, b'\xC8')
+  assert_eq(px.g, b'\x64')
+  assert_eq(px.b, b'\x32')
+  assert_eq(px.a, b'\x80')
+
+  // Convert Rgba8 -> PremulRgba8 -> Rgba8 (alpha=128 halves RGB)
+  let premul = @pixel.convert[@pixel.Rgba8, @pixel.PremulRgba8](checked)
+  let ppx = @pixel.get_pixel[@pixel.PremulRgba8](premul, 1, 1)
+  assert_true((ppx.r.to_int() - 100).abs() <= 1)
+  assert_true((ppx.g.to_int() - 50).abs() <= 1)
+  assert_eq(ppx.a, b'\x80')
+
+  let roundtrip = @pixel.convert[@pixel.PremulRgba8, @pixel.Rgba8](premul)
+  let rpx = @pixel.get_pixel[@pixel.Rgba8](roundtrip, 1, 1)
+  assert_true((rpx.r.to_int() - 200).abs() <= 2)
+  assert_true((rpx.g.to_int() - 100).abs() <= 2)
+
+  // Convert Rgba8 -> RgbaF32 -> Rgb8 -> Gray8
+  let hdr = @pixel.convert[@pixel.Rgba8, @pixel.RgbaF32](checked)
+  let hpx = @pixel.get_pixel[@pixel.RgbaF32](hdr, 0, 0)
+  assert_true(approx_eq(hpx.r.to_double(), 200.0 / 255.0, 0.01))
+  let rgb = @pixel.convert[@pixel.RgbaF32, @pixel.Rgb8](hdr)
+  let checked_rgb = @pixel.assert_channels[@pixel.Rgb8, 3](rgb)
+  let gray = @pixel.convert[@pixel.Rgb8, @pixel.Gray8](checked_rgb)
+  let checked_gray = @pixel.assert_channels[@pixel.Gray8, 1](gray)
+  let gpx = @pixel.get_pixel[@pixel.Gray8](checked_gray, 0, 0)
+  assert_true(gpx.l.to_int() > 100 && gpx.l.to_int() < 130)
+}
+
+///|
+test "pixel: map_pixels, blend_with, and ambient using/given BorderMode & ResampleFilter" {
+  let pixels : Array[#(r : Byte, g : Byte, b : Byte, a : Byte)] = [
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\xFF', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\x00', b = b'\xFF', a = b'\xFF'),
+    #(r = b'\xFF', g = b'\xFF', b = b'\xFF', a = b'\xFF'),
+  ]
+  let img = @pixel.from_pixels[@pixel.Rgba8](2, 2, pixels)
+
+  // Zero-boxing map_pixels Rgba8 -> Gray8
+  let luma_img = @pixel.map_pixels[@pixel.Rgba8, @pixel.Gray8](
+    img,
+    fn(p : #(r : Byte, g : Byte, b : Byte, a : Byte)) {
+      let l = (p.r.to_int() + p.g.to_int() + p.b.to_int()) / 3
+      #(l = l.to_byte())
+    },
+  )
+  assert_eq(@pixel.get_pixel[@pixel.Gray8](luma_img, 0, 0).l, b'\x55')
+  assert_eq(@pixel.get_pixel[@pixel.Gray8](luma_img, 1, 1).l, b'\xFF')
+
+  // Blend Normal & Multiply
+  let white = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\xFF', g = b'\xFF', b = b'\xFF', a = b'\xFF'),
+  )
+  let half_red = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+  )
+  let blended = @pixel.blend_with[@pixel.Rgba8](
+    white,
+    half_red,
+    @pixel.BlendMode::Normal,
+    opacity=0.5,
+  )
+  let bpx = @pixel.get_pixel[@pixel.Rgba8](blended, 0, 0)
+  assert_eq(bpx.r, b'\xFF')
+  assert_true((bpx.g.to_int() - 128).abs() <= 1)
+
+  let mult = @pixel.blend_with[@pixel.Rgba8](
+    white,
+    half_red,
+    @pixel.BlendMode::Multiply,
+  )
+  let mpx = @pixel.get_pixel[@pixel.Rgba8](mult, 0, 0)
+  assert_eq(mpx.r, b'\xFF')
+  assert_eq(mpx.g, b'\x00')
+
+  // Core bridge roundtrip (`to_core` <-> `from_core`)
+  let core_img = @pixel.to_core[@pixel.Rgba8](img)
+  assert_eq(core_img.width, 2)
+  assert_eq(core_img.height, 2)
+  let back_typed = @pixel.from_core[@pixel.Rgb8](core_img)
+  let tpx = @pixel.get_pixel[@pixel.Rgb8](back_typed, 0, 0)
+  assert_eq(tpx.r, b'\xFF')
+  assert_eq(tpx.g, b'\x00')
+}
+
+///|
+test "pixel: cross-package explicit border & filter context calls" {
+  let buf = FixedArray::make(5 * 5 * 4, b'\xFF')
+  for y in 0..<5 {
+    for x in 0..<5 {
+      let o = (y * 5 + x) * 4
+      let v = if x >= 2 { b'\xDC' } else { b'\x14' }
+      buf[o] = v
+      buf[o + 1] = v
+      buf[o + 2] = v
+      buf[o + 3] = b'\xFF'
+    }
+  }
+  let img = @pixel.new_typed[@pixel.Rgba8](5, 5, Bytes::from_array(buf))
+  assert_eq(@pixel.resolve_coord(-2, 4, @pixel.BorderMode::Clamp), 0)
+  assert_eq(@pixel.resolve_coord(-1, 4, @pixel.BorderMode::Wrap), 3)
+  assert_eq(@pixel.resolve_coord(-1, 4, @pixel.BorderMode::Mirror), 1)
+  let blurred = @pixel.convolve[@pixel.Rgba8, 1](
+    img,
+    @pixel.KernelKind::Gaussian,
+    @pixel.BorderMode::Clamp,
+  )
+  let mid_blur = @pixel.get_pixel[@pixel.Rgba8](blurred, 2, 2).r.to_int()
+  assert_true(mid_blur > 80 && mid_blur < 210)
+  let resized = @pixel.resample[@pixel.Rgba8](
+    img,
+    3,
+    3,
+    @pixel.ResampleFilter::Bilinear,
+    @pixel.BorderMode::Clamp,
+  )
+  assert_eq(resized.width(), 3)
+  assert_eq(resized.height(), 3)
+
+  // Radius 3 (7x7) convolution + blend_with dimension mismatch error check
+  let blurred7 = @pixel.convolve[@pixel.Rgba8, 3](
+    img,
+    @pixel.KernelKind::Gaussian,
+    @pixel.BorderMode::Mirror,
+  )
+  assert_eq(blurred7.width(), 5)
+  let mismatch_raised = try {
+    let _ : @pixel.TypedImage[@pixel.Rgba8] = @pixel.blend_with[@pixel.Rgba8](
+      img,
+      resized,
+      @pixel.BlendMode::Screen,
+    )
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(mismatch_raised)
+
+  // Overlay & Additive blend modes
+  let mid_gray = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\x80', g = b'\x80', b = b'\x80', a = b'\xFF'),
+  )
+  let add_res = @pixel.blend_with[@pixel.Rgba8](
+    mid_gray,
+    mid_gray,
+    @pixel.BlendMode::Additive,
+  )
+  assert_eq(@pixel.get_pixel[@pixel.Rgba8](add_res, 0, 0).r, b'\xFF')
+  let ov_res = @pixel.blend_with[@pixel.Rgba8](
+    mid_gray,
+    mid_gray,
+    @pixel.BlendMode::Overlay,
+  )
+  assert_true(@pixel.get_pixel[@pixel.Rgba8](ov_res, 0, 0).r.to_int() >= 120)
+}
+
+///|
+test "pixel: W3C blend_with over transparent dst, NaN safety, overflow guards, and HDR border-aware resample" {
+  // W3C Compositing Level 1 §9.2: opaque red blended over transparent black stays opaque red
+  let transparent = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\x00'),
+  )
+  let opaque_red = @pixel.filled[@pixel.Rgba8](
+    2,
+    2,
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+  )
+  for mode in [
+    @pixel.BlendMode::Normal,
+    @pixel.BlendMode::Multiply,
+    @pixel.BlendMode::Screen,
+    @pixel.BlendMode::Overlay,
+    @pixel.BlendMode::Additive,
+  ] {
+    let out = @pixel.blend_with[@pixel.Rgba8](transparent, opaque_red, mode)
+    let p = @pixel.get_pixel[@pixel.Rgba8](out, 0, 0)
+    assert_eq(p.r, b'\xFF')
+    assert_eq(p.g, b'\x00')
+    assert_eq(p.b, b'\x00')
+    assert_eq(p.a, b'\xFF')
+  }
+
+  // NaN safety in RgbaF32 -> Rgba8 conversion and blend_with opacity
+  let nan_f : Float = Float::from_double(0.0 / 0.0)
+  let nan_hdr = @pixel.filled[@pixel.RgbaF32](
+    1,
+    1,
+    #(r = nan_f, g = 0.5F, b = nan_f, a = 1.0F),
+  )
+  let nan_u8 = @pixel.convert[@pixel.RgbaF32, @pixel.Rgba8](nan_hdr)
+  let np = @pixel.get_pixel[@pixel.Rgba8](nan_u8, 0, 0)
+  assert_eq(np.r, b'\x00')
+  assert_true((np.g.to_int() - 128).abs() <= 1)
+  assert_eq(np.b, b'\x00')
+  assert_eq(np.a, b'\xFF')
+  let nan_blend = @pixel.blend_with[@pixel.Rgba8](
+    opaque_red,
+    transparent,
+    @pixel.BlendMode::Normal,
+    opacity=0.0 / 0.0,
+  )
+  assert_eq(@pixel.get_pixel[@pixel.Rgba8](nan_blend, 0, 0).r, b'\xFF')
+
+  // Int64 overflow guard in filled
+  let filled_overflow = try {
+    let _ : @pixel.TypedImage[@pixel.Rgba8] = @pixel.filled[@pixel.Rgba8](
+      100000,
+      100000,
+      #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\xFF'),
+    )
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(filled_overflow)
+
+  // Full-precision RgbaF32 resample preserves unclamped HDR values (> 1.0)
+  let hdr_bright = @pixel.filled[@pixel.RgbaF32](
+    2,
+    2,
+    #(r = 2.5F, g = 1.75F, b = 0.25F, a = 1.0F),
+  )
+  let hdr_bilinear = @pixel.resample[@pixel.RgbaF32](
+    hdr_bright,
+    4,
+    4,
+    @pixel.ResampleFilter::Bilinear,
+    @pixel.BorderMode::Clamp,
+  )
+  let hb = @pixel.get_pixel[@pixel.RgbaF32](hdr_bilinear, 1, 1)
+  assert_true(approx_eq(hb.r.to_double(), 2.5, 0.01))
+  assert_true(approx_eq(hb.g.to_double(), 1.75, 0.01))
+  let hdr_lanczos = @pixel.resample[@pixel.RgbaF32](
+    hdr_bright,
+    4,
+    4,
+    @pixel.ResampleFilter::Lanczos3,
+    @pixel.BorderMode::Clamp,
+  )
+  let hl = @pixel.get_pixel[@pixel.RgbaF32](hdr_lanczos, 2, 2)
+  assert_true(approx_eq(hl.r.to_double(), 2.5, 0.02))
+
+  // Border-aware resample: 2x2 -> 4x4 Bilinear produces distinct edge pixels under Clamp vs Wrap
+  let red_green : Array[#(r : Byte, g : Byte, b : Byte, a : Byte)] = [
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\xFF', b = b'\x00', a = b'\xFF'),
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\xFF', b = b'\x00', a = b'\xFF'),
+  ]
+  let rg_img = @pixel.from_pixels[@pixel.Rgba8](2, 2, red_green)
+  let up_clamp = @pixel.resample[@pixel.Rgba8](
+    rg_img,
+    4,
+    4,
+    @pixel.ResampleFilter::Bilinear,
+    @pixel.BorderMode::Clamp,
+  )
+  let up_wrap = @pixel.resample[@pixel.Rgba8](
+    rg_img,
+    4,
+    4,
+    @pixel.ResampleFilter::Bilinear,
+    @pixel.BorderMode::Wrap,
+  )
+  let pc = @pixel.get_pixel[@pixel.Rgba8](up_clamp, 0, 1)
+  let pw = @pixel.get_pixel[@pixel.Rgba8](up_wrap, 0, 1)
+  assert_eq(pc.r, b'\xFF')
+  assert_eq(pc.g, b'\x00')
+  assert_true(pw.r.to_int() < 220 && pw.g.to_int() > 40)
+}
+
+///|
+test "pixel: NamedTuple channel views & FromStruct + All structural algebra" {
+  assert_eq(
+    @pixel.channel_count_of_row[#(r : Byte, g : Byte, b : Byte, a : Byte)](),
+    4,
+  )
+  assert_eq(
+    @pixel.channel_names_of_row[#(r : Byte, g : Byte, b : Byte)](),
+    ["r", "g", "b"],
+  )
+
+  let c1 = #(r = b'\x00', g = b'\x64', b = b'\xFF')
+  let c2 = #(r = b'\xFF', g = b'\xC8', b = b'\x00')
+  let mid = @pixel.lerp_channel_row(c1, c2, 0.5)
+  assert_true((mid.r.to_int() - 128).abs() <= 1)
+  assert_true((mid.g.to_int() - 150).abs() <= 1)
+  assert_true((mid.b.to_int() - 128).abs() <= 1)
+
+  let dimmed = @pixel.scale_channel_row(c2, 0.5)
+  assert_true((dimmed.r.to_int() - 128).abs() <= 1)
+  assert_true((dimmed.g.to_int() - 100).abs() <= 1)
+  assert_eq(dimmed.b, b'\x00')
+
+  // Direct FromStruct + All on foreign `@color.Color`
+  let red = @color.Color::rgb(200, 0, 0)
+  let blue = @color.Color::rgb(0, 0, 200)
+  let purple = @pixel.lerp_pixel_struct(red, blue, 0.5)
+  assert_true((purple.r.to_int() - 100).abs() <= 1)
+  assert_eq(purple.g, b'\x00')
+  assert_true((purple.b.to_int() - 100).abs() <= 1)
+  assert_eq(purple.a, b'\xFF')
+  assert_eq(@pixel.pixel_struct_channels[@color.Color](), ["r", "g", "b", "a"])
+
+  // Direct FromStruct + All on user-defined `HdrPixel`
+  let h : HdrPixel = { r: 0.25, g: 0.5, b: 1.0, }
+  let units = @pixel.struct_to_channel_units(h)
+  assert_eq(units.length(), 3)
+  assert_true(approx_eq(units[0], 0.25, 0.001))
+  assert_true(approx_eq(units[1], 0.5, 0.001))
+  assert_true(approx_eq(units[2], 1.0, 0.001))
+}
+
+///|
+test "pixel: BytesPerPixel, HasAlpha, CheckDims, StaticBufferBytes, @tuple.Pick, DecodeBudget, and ColorSpace" {
+  // Match Types: HasAlpha, BytesPerPixel, CheckDims, StaticBufferBytes
+  assert_true(@pixel.has_alpha_of[@pixel.Rgba8]())
+  assert_true(!@pixel.has_alpha_of[@pixel.Rgb8]())
+  assert_true(!@pixel.has_alpha_of[@pixel.Gray8]())
+  assert_true(@pixel.has_alpha_of[@pixel.RgbaF32]())
+  assert_true(@pixel.has_alpha_of[@pixel.PremulRgba8]())
+  assert_eq(@pixel.static_buffer_bytes[@pixel.Rgba8, 4, 3](), 48)
+  assert_eq(@pixel.static_buffer_bytes[@pixel.Rgb8, 4, 3](), 36)
+  assert_eq(@pixel.static_buffer_bytes[@pixel.Gray8, 4, 3](), 12)
+  assert_eq(@pixel.static_buffer_bytes[@pixel.RgbaF32, 2, 2](), 64)
+
+  // Static + runtime assert_dims & ImageMeta + @tuple.Pick
+  let img = @pixel.filled[@pixel.Rgba8](
+    4,
+    3,
+    #(r = b'\xAA', g = b'\xBB', b = b'\xCC', a = b'\xDD'),
+  )
+  let verified = @pixel.assert_dims[@pixel.Rgba8, 4, 3](img)
+  assert_eq(verified.width(), 4)
+  let wrong_dims = try {
+    let _ : @pixel.TypedImage[@pixel.Rgba8] = @pixel.assert_dims[@pixel.Rgba8, 2, 2](
+      img,
+    )
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(wrong_dims)
+
+  let meta = @pixel.meta_of[@pixel.Rgba8](verified)
+  assert_eq(meta.width, 4)
+  assert_eq(meta.height, 3)
+  assert_eq(meta.channels, 4)
+  assert_eq(meta.bytes_per_pixel, 4)
+  assert_true(meta.has_alpha)
+
+  // @tuple.Pick on pixel NamedTuple rows and accessible structs (ImageMeta & @color.Color)
+  let px = @pixel.get_pixel[@pixel.Rgba8](verified, 0, 0)
+  let rgb_only = @pixel.pick_rgb[#(r : Byte, g : Byte, b : Byte, a : Byte)](px)
+  assert_eq(rgb_only.r, b'\xAA')
+  assert_eq(rgb_only.g, b'\xBB')
+  assert_eq(rgb_only.b, b'\xCC')
+  let ra = @pixel.pick_channels[#(r : Byte, g : Byte, b : Byte, a : Byte), (
+    "r",
+    "a",
+  )](px)
+  assert_eq(ra.r, b'\xAA')
+  assert_eq(ra.a, b'\xDD')
+
+  let hdr_rg = @pixel.pick_struct_fields[HdrPixel, ("r", "b")](
+    { r: 0.25F, g: 0.5F, b: 0.75F, },
+  )
+  assert_true(approx_eq(hdr_rg.r.to_double(), 0.25, 0.001))
+  assert_true(approx_eq(hdr_rg.b.to_double(), 0.75, 0.001))
+
+  let color_rg = @pixel.pick_struct_fields[@color.Color, ("r", "g")](
+    @color.Color::rgb(12, 34, 56),
+  )
+  assert_eq(color_rg.r, b'\x0C')
+  assert_eq(color_rg.g, b'\x22')
+
+  // Ambient `using`/`given` DecodeBudget & ColorSpace
+  let ok_budget = @pixel.DecodeBudget::limited(8, 8, 256L)
+  let checked_img = @pixel.new_typed_checked[@pixel.Rgba8](
+    4,
+    3,
+    Bytes::make(48, b'\xFF'),
+    ok_budget,
+  )
+  assert_eq(checked_img.width(), 4)
+  let tiny_budget = @pixel.DecodeBudget::limited(2, 2, 16L)
+  let over_budget = try {
+    let _ : @pixel.TypedImage[@pixel.Rgba8] = @pixel.new_typed_checked[@pixel.Rgba8](
+      4,
+      3,
+      Bytes::make(48, b'\xFF'),
+      tiny_budget,
+    )
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(over_budget)
+
+  // ColorSpace sRGB <-> Linear roundtrip vs Linear identity
+  let lin_id = @pixel.channel_to_linear(0.5, @pixel.ColorSpace::Linear)
+  assert_true(approx_eq(lin_id, 0.5, 0.0001))
+  let srgb_lin = @pixel.channel_to_linear(0.5, @pixel.ColorSpace::Srgb)
+  assert_true(srgb_lin > 0.20 && srgb_lin < 0.23)
+  let srgb_back = @pixel.channel_from_linear(srgb_lin, @pixel.ColorSpace::Srgb)
+  assert_true(approx_eq(srgb_back, 0.5, 0.001))
+
+  // Mirror border regression: Int32::min_value and large limit never hang or overflow
+  assert_eq(@pixel.resolve_coord(-2147483648, 4, @pixel.BorderMode::Mirror), 2)
+  assert_eq(
+    @pixel.resolve_coord(-2147483648, 0x7FFF_FFFF, @pixel.BorderMode::Mirror),
+    2147483644,
+  )
+  assert_eq(@pixel.resolve_coord(-7, 4, @pixel.BorderMode::Mirror), 1)
+  assert_eq(@pixel.resolve_coord(7, 4, @pixel.BorderMode::Mirror), 1)
+
+  // from_pixels length rejection & new_typed dimension overflow rejection
+  let short_px = try {
+    let _ : @pixel.TypedImage[@pixel.Gray8] = @pixel.from_pixels[@pixel.Gray8](
+      2,
+      2,
+      [#(l = b'\x01')],
+    )
+    false
+  } catch {
+    @core.ImageError::CorruptData(_) => true
+    _ => false
+  }
+  assert_true(short_px)
+
+  let big_typed = try {
+    let _ : @pixel.TypedImage[@pixel.RgbaF32] = @pixel.new_typed[@pixel.RgbaF32](
+      16384,
+      16384,
+      b"",
+    )
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(big_typed)
+}

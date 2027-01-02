@@ -1,0 +1,577 @@
+///|
+// Generated big-endian I/O helpers (`push_be_u32`, `read_be_u32_bytes`).
+const PngBeIo = @img_gen.be_io! {
+  push_u32;
+  read_u32;
+}
+
+///|
+fn push_chunk(
+  out : Array[Byte],
+  chunk_type : Array[Byte],
+  payload : Array[Byte],
+) -> Unit {
+  push_be_u32(out, payload.length().reinterpret_as_uint())
+  let crc_start = out.length()
+  for b in chunk_type {
+    out.push(b)
+  }
+  for b in payload {
+    out.push(b)
+  }
+  let hasher = @checksum.Crc32::new()
+  hasher.update(Bytes::from_array(out)[crc_start:])
+  push_be_u32(out, hasher.value())
+}
+
+///|
+fn paeth_predictor(a : Int32, b : Int32, c : Int32) -> Int32 {
+  let p = a + b - c
+  let pa = (p - a).abs()
+  let pb = (p - b).abs()
+  let pc = (p - c).abs()
+  if pa <= pb && pa <= pc {
+    a
+  } else if pb <= pc { b } else { c }
+}
+
+///|
+fn abs_signed_byte_cost(v : Int32) -> Int32 {
+  let b : Int32 = v & 0xff
+  if b <= 128 {
+    b
+  } else {
+    256 - b
+  }
+}
+
+///|
+fn checked_rgba_len_png(width : Int32, height : Int32) -> Int32? {
+  if width <= 0 || height <= 0 {
+    return None
+  }
+  let total = width.to_int64() * height.to_int64() * 4L
+  if total <= 0L || total > 0x7FFF_FFFFL {
+    None
+  } else {
+    Some(total.to_int())
+  }
+}
+
+///|
+// Generated branch-free PNG scanline unfilters, adaptive scanline filter, and
+// shared/local decode entrypoints via `graft/vm` macro.
+const PngScanlineFilters = @img_gen.png_scanline_filters! { rfc2083 }
+
+///|
+fn raw_filter0_scanlines(
+  width : Int32,
+  height : Int32,
+  rgba : Bytes,
+) -> Array[Byte] {
+  let row_bytes = width * 4
+  let out : Array[Byte] = Array(capacity=height * (1 + row_bytes))
+  for y in 0..<height {
+    out.push(b'\x00')
+    let src_row = y * row_bytes
+    for i in 0..<row_bytes {
+      out.push(rgba[src_row + i])
+    }
+  }
+  out
+}
+
+///|
+/// Encodes straight RGBA8 pixels (`width * height * 4` bytes) into a standard
+/// lossless 8-bit RGBA PNG (`color type 6`).
+///
+/// When `compress` is `true` (default), uses adaptive scanline filtering plus
+/// `@zlib.compress` (`Standard(level=6)`). When `false`, uses fast uncompressed
+/// stored blocks (`Standard(level=0)`, `fast_store=true`). Returns `b""` on
+/// invalid dimensions or truncated input.
+pub fn encode_rgba(
+  width : Int32,
+  height : Int32,
+  rgba : Bytes,
+  compress~ : Bool = true,
+) -> Bytes {
+  guard checked_rgba_len_png(width, height) is Some(expected) &&
+    rgba.length() >= expected else {
+    return b""
+  }
+  let out : Array[Byte] = [
+    b'\x89',
+    b'\x50',
+    b'\x4E',
+    b'\x47',
+    b'\x0D',
+    b'\x0A',
+    b'\x1A',
+    b'\x0A',
+  ]
+  let ihdr : Array[Byte] = []
+  push_be_u32(ihdr, width.reinterpret_as_uint())
+  push_be_u32(ihdr, height.reinterpret_as_uint())
+  ihdr.push(b'\x08') // bit depth: 8
+  ihdr.push(b'\x06') // color type: RGBA (6)
+  ihdr.push(b'\x00') // compression: deflate
+  ihdr.push(b'\x00') // filter: adaptive
+  ihdr.push(b'\x00') // interlace: none
+  push_chunk(out, [b'\x49', b'\x48', b'\x44', b'\x52'], ihdr)
+
+  let zlib_bytes = if compress {
+    let filtered = filter_rgba_scanlines(width, height, rgba)
+      |> Bytes::from_array
+    @zlib.compress(filtered[:], strategy=Standard(level=6))
+  } else {
+    let raw = raw_filter0_scanlines(width, height, rgba) |> Bytes::from_array
+    @zlib.compress(raw[:], strategy=Standard(level=0), fast_store=true)
+  }
+  let zlib : Array[Byte] = Array::makei(
+    zlib_bytes.length(),
+    fn(i) { zlib_bytes[i] },
+  )
+  push_chunk(out, [b'\x49', b'\x44', b'\x41', b'\x54'], zlib)
+  push_chunk(out, [b'\x49', b'\x45', b'\x4E', b'\x44'], [])
+  Bytes::from_array(out)
+}
+
+///|
+/// Encodes an `@core.Image` as a lossless 8-bit RGBA PNG (`color type 6`).
+pub fn encode(img : @core.Image, compress~ : Bool = true) -> Bytes {
+  let rgba = img.to_rgba8()
+  encode_rgba(rgba.width, rgba.height, rgba.data, compress~)
+}
+
+///|
+/// Reads `(width, height)` from a PNG IHDR chunk without decompressing pixel data.
+pub fn read_dimensions(data : Bytes) -> (Int32, Int32)? {
+  guard data.length() >= 24 &&
+    data[:] is [
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      _,
+      _,
+      _,
+      _,
+      b'I',
+      b'H',
+      b'D',
+      b'R',
+      ..,
+    ] else {
+    return None
+  }
+  let w = read_be_u32_bytes(data, 16)
+  let h = read_be_u32_bytes(data, 20)
+  guard w > 0U && h > 0U && w <= 0x7FFF_FFFFU && h <= 0x7FFF_FFFFU else {
+    return None
+  }
+  Some((w.reinterpret_as_int(), h.reinterpret_as_int()))
+}
+
+///|
+fn valid_png_color_depth(color_type : Int32, bit_depth : Int32) -> Bool {
+  match color_type {
+    0 =>
+      bit_depth == 1 ||
+        bit_depth == 2 ||
+        bit_depth == 4 ||
+        bit_depth == 8 ||
+        bit_depth == 16
+    2 => bit_depth == 8 || bit_depth == 16
+    3 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8
+    4 => bit_depth == 8 || bit_depth == 16
+    6 => bit_depth == 8 || bit_depth == 16
+    _ => false
+  }
+}
+
+///|
+fn png_samples_per_pixel(color_type : Int32) -> Int32 {
+  match color_type {
+    0 | 3 => 1
+    2 => 3
+    4 => 2
+    6 => 4
+    _ => 0
+  }
+}
+
+///|
+fn scale_subbyte_sample_to_u8(sample : Int32, bit_depth : Int32) -> Byte {
+  match bit_depth {
+    1 => if sample != 0 { b'\xFF' } else { b'\x00' }
+    2 => (sample * 85).to_byte()
+    4 => (sample * 17).to_byte()
+    _ => sample.to_byte()
+  }
+}
+
+///|
+fn read_packed_sample(
+  row : FixedArray[Byte],
+  idx : Int32,
+  bd : Int32,
+) -> Int32 {
+  match bd {
+    1 => (row[idx >> 3].to_int() >> (7 - (idx & 7))) & 1
+    2 => (row[idx >> 2].to_int() >> ((3 - (idx & 3)) * 2)) & 3
+    4 => (row[idx >> 1].to_int() >> ((1 - (idx & 1)) * 4)) & 15
+    8 => row[idx].to_int()
+    _ => 0
+  }
+}
+
+///|
+fn decode_png_pass_row(
+  cur : FixedArray[Byte],
+  out : FixedArray[Byte],
+  width : Int32,
+  color_type : Int32,
+  bit_depth : Int32,
+  plte : Array[Byte],
+  trns : Array[Byte],
+  pass_w : Int32,
+  dest_y : Int32,
+  x_start : Int32,
+  x_step : Int32,
+) -> Unit {
+  let has_trns_gray = color_type == 0 && trns.length() >= 2
+  let trns_gray = if has_trns_gray {
+    (trns[0].to_int() << 8) | trns[1].to_int()
+  } else {
+    -1
+  }
+  let has_trns_rgb = color_type == 2 && trns.length() >= 6
+  let trns_r = if has_trns_rgb {
+    (trns[0].to_int() << 8) | trns[1].to_int()
+  } else {
+    -1
+  }
+  let trns_g = if has_trns_rgb {
+    (trns[2].to_int() << 8) | trns[3].to_int()
+  } else {
+    -1
+  }
+  let trns_b = if has_trns_rgb {
+    (trns[4].to_int() << 8) | trns[5].to_int()
+  } else {
+    -1
+  }
+  let plte_entries = plte.length() / 3
+  let row_base = dest_y * width * 4
+
+  for px in 0..<pass_w {
+    let dest_x = x_start + px * x_step
+    let off = row_base + dest_x * 4
+    match color_type {
+      0 =>
+        if bit_depth == 16 {
+          let o = px * 2
+          let raw = (cur[o].to_int() << 8) | cur[o + 1].to_int()
+          let v = cur[o]
+          out[off] = v
+          out[off + 1] = v
+          out[off + 2] = v
+          out[off + 3] = if has_trns_gray && raw == trns_gray {
+            b'\x00'
+          } else {
+            b'\xFF'
+          }
+        } else {
+          let raw = read_packed_sample(cur, px, bit_depth)
+          let v = scale_subbyte_sample_to_u8(raw, bit_depth)
+          out[off] = v
+          out[off + 1] = v
+          out[off + 2] = v
+          out[off + 3] = if has_trns_gray && raw == trns_gray {
+            b'\x00'
+          } else {
+            b'\xFF'
+          }
+        }
+      2 =>
+        if bit_depth == 16 {
+          let o = px * 6
+          let rr = (cur[o].to_int() << 8) | cur[o + 1].to_int()
+          let rg = (cur[o + 2].to_int() << 8) | cur[o + 3].to_int()
+          let rb = (cur[o + 4].to_int() << 8) | cur[o + 5].to_int()
+          out[off] = cur[o]
+          out[off + 1] = cur[o + 2]
+          out[off + 2] = cur[o + 4]
+          out[off + 3] = if has_trns_rgb &&
+            rr == trns_r &&
+            rg == trns_g &&
+            rb == trns_b {
+            b'\x00'
+          } else {
+            b'\xFF'
+          }
+        } else {
+          let o = px * 3
+          let rr = cur[o].to_int()
+          let rg = cur[o + 1].to_int()
+          let rb = cur[o + 2].to_int()
+          out[off] = cur[o]
+          out[off + 1] = cur[o + 1]
+          out[off + 2] = cur[o + 2]
+          out[off + 3] = if has_trns_rgb &&
+            rr == trns_r &&
+            rg == trns_g &&
+            rb == trns_b {
+            b'\x00'
+          } else {
+            b'\xFF'
+          }
+        }
+      3 => {
+        let idx = read_packed_sample(cur, px, bit_depth)
+        if idx >= 0 && idx < plte_entries {
+          let po = idx * 3
+          out[off] = plte[po]
+          out[off + 1] = plte[po + 1]
+          out[off + 2] = plte[po + 2]
+          out[off + 3] = if idx < trns.length() { trns[idx] } else { b'\xFF' }
+        }
+      }
+      4 =>
+        if bit_depth == 16 {
+          let o = px * 4
+          let v = cur[o]
+          out[off] = v
+          out[off + 1] = v
+          out[off + 2] = v
+          out[off + 3] = cur[o + 2]
+        } else {
+          let o = px * 2
+          let v = cur[o]
+          out[off] = v
+          out[off + 1] = v
+          out[off + 2] = v
+          out[off + 3] = cur[o + 1]
+        }
+      _ =>
+        if bit_depth == 16 {
+          let o = px * 8
+          out[off] = cur[o]
+          out[off + 1] = cur[o + 2]
+          out[off + 2] = cur[o + 4]
+          out[off + 3] = cur[o + 6]
+        } else {
+          let o = px * 4
+          out[off] = cur[o]
+          out[off + 1] = cur[o + 1]
+          out[off + 2] = cur[o + 2]
+          out[off + 3] = cur[o + 3]
+        }
+    }
+  }
+}
+
+///|
+fn decode_png_rgba_impl(data : Bytes, use_local : Bool) -> (
+  Int32,
+  Int32,
+  Bytes,
+) raise @core.ImageError {
+  guard data[:] is [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] else {
+    raise @core.ImageError::invalid_header("invalid PNG signature")
+  }
+
+  let adam7_x_starts : Array[Int32] = [0, 4, 0, 2, 0, 1, 0]
+  let adam7_y_starts : Array[Int32] = [0, 0, 4, 0, 2, 0, 1]
+  let adam7_x_steps : Array[Int32] = [8, 8, 4, 4, 2, 2, 1]
+  let adam7_y_steps : Array[Int32] = [8, 8, 8, 4, 4, 2, 2]
+  let single_pass_starts : Array[Int32] = [0]
+  let single_pass_steps : Array[Int32] = [1]
+
+  let mut pos = 8
+  let mut width = 0
+  let mut height = 0
+  let mut bit_depth = 0
+  let mut color_type = 0
+  let mut interlace = 0
+  let mut has_ihdr = false
+  let plte : Array[Byte] = []
+  let trns : Array[Byte] = []
+  let idat : Array[Byte] = []
+
+  let data_len64 = data.length().to_int64()
+  while pos.to_int64() + 12L <= data_len64 {
+    let chunk_len64 = read_be_u32_bytes(data, pos).to_int64()
+    let next_pos64 = pos.to_int64() + 12L + chunk_len64
+    guard chunk_len64 >= 0L &&
+      chunk_len64 <= 0x7FFF_FFFFL &&
+      next_pos64 <= data_len64 else {
+      raise @core.ImageError::corrupt_data("truncated PNG chunk")
+    }
+    let chunk_len = chunk_len64.to_int()
+    let type_off = pos + 4
+    let pay_off = pos + 8
+    let crc_off = pay_off + chunk_len
+    let chunk_crc = if use_local {
+      @checksum.crc32_local(data[type_off:crc_off])
+    } else {
+      @checksum.crc32(data[type_off:crc_off])
+    }
+    guard chunk_crc == read_be_u32_bytes(data, crc_off) else {
+      raise @core.ImageError::corrupt_data("PNG chunk CRC mismatch")
+    }
+    match data[type_off:type_off + 4] {
+      [b'I', b'H', b'D', b'R'] => {
+        guard chunk_len == 13 else {
+          raise @core.ImageError::invalid_header("invalid IHDR length")
+        }
+        width = read_be_u32_bytes(data, pay_off).reinterpret_as_int()
+        height = read_be_u32_bytes(data, pay_off + 4).reinterpret_as_int()
+        bit_depth = data[pay_off + 8].to_int()
+        color_type = data[pay_off + 9].to_int()
+        let comp = data[pay_off + 10].to_int()
+        let filt = data[pay_off + 11].to_int()
+        interlace = data[pay_off + 12].to_int()
+        guard valid_png_color_depth(color_type, bit_depth) &&
+          comp == 0 &&
+          filt == 0 &&
+          (interlace == 0 || interlace == 1) else {
+          raise @core.ImageError::unsupported("unsupported PNG header options")
+        }
+        has_ihdr = true
+      }
+      [b'P', b'L', b'T', b'E'] => {
+        guard chunk_len > 0 && chunk_len % 3 == 0 && chunk_len <= 768 else {
+          raise @core.ImageError::corrupt_data("invalid PLTE chunk")
+        }
+        plte.clear()
+        for i in 0..<chunk_len {
+          plte.push(data[pay_off + i])
+        }
+      }
+      [b't', b'R', b'N', b'S'] => {
+        trns.clear()
+        for i in 0..<chunk_len {
+          trns.push(data[pay_off + i])
+        }
+      }
+      [b'I', b'D', b'A', b'T'] =>
+        for i in 0..<chunk_len {
+          idat.push(data[pay_off + i])
+        }
+      [b'I', b'E', b'N', b'D'] => break
+      _ => ()
+    }
+    pos = crc_off + 4
+  }
+
+  guard has_ihdr else {
+    raise @core.ImageError::invalid_header("missing PNG IHDR chunk")
+  }
+  guard checked_rgba_len_png(width, height) is Some(total_rgba) else {
+    raise @core.ImageError::invalid_dimensions(
+      "invalid PNG dimensions \{width}x\{height}",
+    )
+  }
+  guard color_type != 3 || !plte.is_empty() else {
+    raise @core.ImageError::corrupt_data("indexed PNG missing PLTE chunk")
+  }
+  let spp = png_samples_per_pixel(color_type)
+  let raw_row_bytes64 = (width.to_int64() * spp.to_int64() *
+    bit_depth.to_int64() +
+    7L) /
+    8L
+  let max_raw64 = (raw_row_bytes64 + 1L) * height.to_int64() +
+    (if interlace == 1 { 7L * height.to_int64() } else { 0L })
+  let max_raw_bytes = if max_raw64 > 0x7FFF_FFFFL || max_raw64 < 0L {
+    67108864
+  } else {
+    max_raw64.to_int()
+  }
+  let idat_bytes = Bytes::from_array(idat)
+  let raw = try {
+    if use_local {
+      @zlib.decompress_local(idat_bytes[:], max_output_bytes=max_raw_bytes)
+    } else {
+      @zlib.decompress(idat_bytes[:], max_output_bytes=max_raw_bytes)
+    }
+  } catch {
+    _ =>
+      raise @core.ImageError::corrupt_data(
+        "failed to decompress PNG IDAT stream",
+      )
+  }
+  let raw_bpp = (spp * bit_depth + 7) / 8
+  let bpp = if raw_bpp < 1 { 1 } else { raw_bpp }
+  let out = FixedArray::make(total_rgba, b'\x00')
+
+  let x_starts = if interlace == 1 {
+    adam7_x_starts
+  } else {
+    single_pass_starts
+  }
+  let y_starts = if interlace == 1 {
+    adam7_y_starts
+  } else {
+    single_pass_starts
+  }
+  let x_steps = if interlace == 1 { adam7_x_steps } else { single_pass_steps }
+  let y_steps = if interlace == 1 { adam7_y_steps } else { single_pass_steps }
+
+  let mut raw_pos = 0
+  for pass_idx in 0..<x_starts.length() {
+    let xs = x_starts[pass_idx]
+    let ys = y_starts[pass_idx]
+    let xstep = x_steps[pass_idx]
+    let ystep = y_steps[pass_idx]
+    if xs >= width || ys >= height {
+      continue
+    }
+    let pass_w = (width - xs + xstep - 1) / xstep
+    let pass_h = (height - ys + ystep - 1) / ystep
+    if pass_w <= 0 || pass_h <= 0 {
+      continue
+    }
+    let row_bytes64 = (pass_w.to_int64() * spp.to_int64() *
+      bit_depth.to_int64() +
+      7L) /
+      8L
+    let pass_bytes64 = pass_h.to_int64() * (1L + row_bytes64)
+    guard row_bytes64 >= 0L &&
+      row_bytes64 <= 0x7FFF_FFFFL &&
+      pass_bytes64 >= 0L &&
+      raw_pos.to_int64() + pass_bytes64 <= raw.length().to_int64() else {
+      raise @core.ImageError::corrupt_data("truncated PNG scanline data")
+    }
+    let row_bytes = row_bytes64.to_int()
+    let cur = FixedArray::make(row_bytes, b'\x00')
+    let prev = FixedArray::make(row_bytes, b'\x00')
+    for py in 0..<pass_h {
+      let filter_type = raw[raw_pos].to_int()
+      raw_pos = raw_pos + 1
+      unfilter_png_row(filter_type, raw, raw_pos, row_bytes, bpp, cur, prev)
+      raw_pos = raw_pos + row_bytes
+      decode_png_pass_row(
+        cur,
+        out,
+        width,
+        color_type,
+        bit_depth,
+        plte,
+        trns,
+        pass_w,
+        ys + py * ystep,
+        xs,
+        xstep,
+      )
+      for i in 0..<row_bytes {
+        prev[i] = cur[i]
+      }
+    }
+  }
+  (width, height, Bytes::from_array(out))
+}

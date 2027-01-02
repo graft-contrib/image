@@ -1,0 +1,1156 @@
+///|
+/// User-facing `graft/vm` macro plugin for `graft-contrib/image`.
+///
+/// Provides `#@image.kernel(...)` for compile-time validated, statically unrolled
+/// 2D convolution kernels with zero-weight tap elimination and exact
+/// `@elab.Diag` diagnostics.
+
+///|
+priv struct KernelSpec {
+  width : Int32
+  height : Int32
+  weights : Array[Int32]
+  weight_sum : Int32
+  divisor : Int32
+  nonzero_taps : Int32
+  preserve_alpha : Bool
+}
+
+///|
+fn parse_signed_i32(raw : String) -> Int32? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let mut neg = false
+  let mut idx = 0
+  let first = s.code_unit_at(0).to_int()
+  if first == '-'.to_int() {
+    neg = true
+    idx = 1
+  } else if first == '+'.to_int() {
+    idx = 1
+  }
+  if idx >= s.length() {
+    return None
+  }
+  let mut acc : Int64 = 0L
+  let mut digits = 0
+  while idx < s.length() {
+    let cu = s.code_unit_at(idx).to_int()
+    if cu == '_'.to_int() {
+      idx += 1
+      continue
+    }
+    if cu < '0'.to_int() || cu > '9'.to_int() {
+      return None
+    }
+    acc = acc * 10L + (cu - '0'.to_int()).to_int64()
+    if acc > 0x8000_0000L {
+      return None
+    }
+    digits += 1
+    idx += 1
+  }
+  if digits == 0 {
+    return None
+  }
+  let signed = if neg { -acc } else { acc }
+  if signed > 0x7FFF_FFFFL || signed < -0x8000_0000L {
+    return None
+  }
+  Some(signed.to_int())
+}
+
+///|
+fn parse_bool_lit(raw : String) -> Bool? {
+  match raw.trim().to_owned() {
+    "true" => Some(true)
+    "false" => Some(false)
+    _ => None
+  }
+}
+
+///|
+fn find_diag_span(
+  base_span : @elab.Span,
+  raw_body : String,
+  needle : String,
+) -> @elab.Span {
+  if !needle.is_empty() {
+    match raw_body.find(needle) {
+      Some(rel_start) =>
+        return {
+          origin: base_span.origin,
+          start: base_span.start + rel_start,
+          end: base_span.start + rel_start + needle.length(),
+        }
+      None => ()
+    }
+  }
+  {
+    origin: base_span.origin,
+    start: base_span.start,
+    end: base_span.start + raw_body.length(),
+  }
+}
+
+///|
+fn[T] kernel_err(
+  base_span : @elab.Span,
+  raw_body : String,
+  msg : String,
+  needle~ : String = "",
+  note? : String,
+  suggestion? : (String, String),
+) -> T raise @elab.ElabFail {
+  let span = find_diag_span(base_span, raw_body, needle)
+  let mut diag = @elab.Diag::error(msg, span~)
+  if note is Some(n) {
+    diag = diag.with_note(n)
+  }
+  if suggestion is Some((smsg, repl)) {
+    diag = diag.with_suggestion(
+      {
+        message: smsg,
+        replacement: repl,
+        span,
+        applicability: MaybeIncorrect,
+      },
+    )
+  }
+  raise @elab.ElabFail::Failed(diag)
+}
+
+///|
+/// Splits top-level comma-separated `key = value` pairs respecting `[...]` and `"..."`.
+fn parse_kernel_kv(raw_in : String) -> Result[Array[(String, String)], String] {
+  let trimmed0 = raw_in.trim().to_owned()
+  let raw = if trimmed0.has_prefix("(") &&
+    trimmed0.has_suffix(")") &&
+    trimmed0.length() >= 2 {
+    trimmed0.clamped_view(start=1, end=trimmed0.length() - 1).to_owned()
+  } else {
+    trimmed0
+  }
+  let out : Array[(String, String)] = []
+  let len = raw.length()
+  let mut i = 0
+  let mut start = 0
+  let mut depth = 0
+  let mut in_str = false
+  let mut escaped = false
+  let push_seg = fn(seg_raw : String) -> Result[Unit, String] {
+    let seg = seg_raw.trim().to_owned()
+    if seg.is_empty() {
+      return Ok(())
+    }
+    guard seg.find("=") is Some(eq_idx) else {
+      return Err(
+        "image: #@image.kernel expected `key = value` argument (got '\{seg}')",
+      )
+    }
+    let k = seg.clamped_view(start=0, end=eq_idx).to_owned().trim().to_owned()
+    let v = seg.clamped_view(
+      start=eq_idx + 1,
+      end=seg.length(),
+    ).to_owned().trim().to_owned()
+    if k.is_empty() || v.is_empty() {
+      return Err("image: #@image.kernel empty key or value in '\{seg}'")
+    }
+    out.push((k, v))
+    Ok(())
+  }
+  while i < len {
+    let cu = raw.code_unit_at(i).to_int()
+    if in_str {
+      if escaped {
+        escaped = false
+      } else if cu == '\\'.to_int() {
+        escaped = true
+      } else if cu == '"'.to_int() {
+        in_str = false
+      }
+    } else if cu == '"'.to_int() {
+      in_str = true
+    } else if cu == '['.to_int() || cu == '('.to_int() || cu == '{'.to_int() {
+      depth += 1
+    } else if cu == ']'.to_int() || cu == ')'.to_int() || cu == '}'.to_int() {
+      if depth > 0 {
+        depth -= 1
+      }
+    } else if cu == ','.to_int() && depth == 0 {
+      let seg = raw.clamped_view(start=start, end=i).to_owned()
+      match push_seg(seg) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  let tail = raw.clamped_view(start=start, end=len).to_owned()
+  match push_seg(tail) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Parses a whitespace- or comma-separated list of signed integer weights.
+fn parse_weight_list(raw : String) -> Result[Array[Int32], String] {
+  let trimmed = raw.trim().to_owned()
+  let inner = if trimmed.has_prefix("[") && trimmed.has_suffix("]") {
+    trimmed.clamped_view(start=1, end=trimmed.length() - 1).to_owned()
+  } else {
+    trimmed
+  }
+  let weights : Array[Int32] = []
+  let len = inner.length()
+  let mut i = 0
+  let mut pending_sign : Int32 = 0
+  while i < len {
+    while i < len {
+      let cu = inner.code_unit_at(i).to_int()
+      if cu == ' '.to_int() ||
+        cu == '\t'.to_int() ||
+        cu == '\r'.to_int() ||
+        cu == '\n'.to_int() ||
+        cu == ','.to_int() {
+        i += 1
+      } else {
+        break
+      }
+    }
+    if i >= len {
+      break
+    }
+    let tok_start = i
+    while i < len {
+      let cu = inner.code_unit_at(i).to_int()
+      if cu == ' '.to_int() ||
+        cu == '\t'.to_int() ||
+        cu == '\r'.to_int() ||
+        cu == '\n'.to_int() ||
+        cu == ','.to_int() {
+        break
+      }
+      i += 1
+    }
+    let tok = inner.clamped_view(start=tok_start, end=i).to_owned()
+    if tok == "-" {
+      if pending_sign != 0 {
+        return Err("image: #@image.kernel invalid integer weight '\{tok}'")
+      }
+      pending_sign = -1
+      continue
+    } else if tok == "+" {
+      if pending_sign != 0 {
+        return Err("image: #@image.kernel invalid integer weight '\{tok}'")
+      }
+      pending_sign = 1
+      continue
+    }
+    match parse_signed_i32(tok) {
+      Some(v) => {
+        let signed_v = if pending_sign == -1 { -v } else { v }
+        pending_sign = 0
+        weights.push(signed_v)
+      }
+      None =>
+        return Err("image: #@image.kernel invalid integer weight '\{tok}'")
+    }
+  }
+  if pending_sign != 0 {
+    return Err(
+      "image: #@image.kernel trailing unary sign without integer weight",
+    )
+  }
+  Ok(weights)
+}
+
+///|
+/// Parses a 2D kernel matrix from either nested brackets `[[1, 2, 1], [2, 4, 2], [1, 2, 1]]`
+/// or a semicolon-delimited string `"1 2 1; 2 4 2; 1 2 1"`.
+fn parse_rows_matrix(raw : String) -> Result[Array[Array[Int32]], String] {
+  let trimmed = raw.trim().to_owned()
+  if trimmed.has_prefix("\"") &&
+    trimmed.has_suffix("\"") &&
+    trimmed.length() >= 2 {
+    let body = trimmed.clamped_view(
+      start=1,
+      end=trimmed.length() - 1,
+    ).to_owned()
+    let rows : Array[Array[Int32]] = []
+    for part in body.split(";") {
+      let row_s = part.to_owned().trim().to_owned()
+      if row_s.is_empty() {
+        continue
+      }
+      match parse_weight_list(row_s) {
+        Ok(ws) => rows.push(ws)
+        Err(e) => return Err(e)
+      }
+    }
+    return Ok(rows)
+  }
+  if trimmed.has_prefix("[") && trimmed.has_suffix("]") {
+    let inner = trimmed.clamped_view(
+      start=1,
+      end=trimmed.length() - 1,
+    ).to_owned()
+    let rows : Array[Array[Int32]] = []
+    let len = inner.length()
+    let mut i = 0
+    while i < len {
+      while i < len {
+        let cu = inner.code_unit_at(i).to_int()
+        if cu == ' '.to_int() ||
+          cu == '\t'.to_int() ||
+          cu == '\r'.to_int() ||
+          cu == '\n'.to_int() ||
+          cu == ','.to_int() {
+          i += 1
+        } else {
+          break
+        }
+      }
+      if i >= len {
+        break
+      }
+      if inner.code_unit_at(i).to_int() != '['.to_int() {
+        return Err(
+          "image: #@image.kernel `rows` must be a nested `[[...], ...]` matrix or quoted `\"...; ...\"` string",
+        )
+      }
+      let row_start = i
+      let mut depth = 0
+      while i < len {
+        let cu = inner.code_unit_at(i).to_int()
+        if cu == '['.to_int() {
+          depth += 1
+        } else if cu == ']'.to_int() {
+          depth -= 1
+          if depth == 0 {
+            i += 1
+            break
+          }
+        }
+        i += 1
+      }
+      if depth != 0 {
+        return Err("image: #@image.kernel unclosed '[' in `rows`")
+      }
+      let row_str = inner.clamped_view(start=row_start, end=i).to_owned()
+      match parse_weight_list(row_str) {
+        Ok(ws) => rows.push(ws)
+        Err(e) => return Err(e)
+      }
+    }
+    return Ok(rows)
+  }
+  Err(
+    "image: #@image.kernel `rows` must be `[[...], ...]` or `\"r0; r1; ...\"` (got '\{trimmed}')",
+  )
+}
+
+///|
+fn parse_and_validate_kernel(
+  base_span : @elab.Span,
+  raw_body : String,
+) -> KernelSpec raise @elab.ElabFail {
+  let kvs = match parse_kernel_kv(raw_body) {
+    Ok(v) => v
+    Err(e) => return kernel_err(base_span, raw_body, e)
+  }
+  if kvs.is_empty() {
+    return kernel_err(
+      base_span,
+      raw_body,
+      "image: #@image.kernel requires `rows = [[...], ...]` or `width`, `height`, and `weights`",
+      suggestion=(
+        "provide an odd-sized kernel matrix",
+        "#@image.kernel(rows = [[1, 2, 1], [2, 4, 2], [1, 2, 1]], divisor = 16, normalize = true)",
+      ),
+    )
+  }
+  let mut rows_opt : String? = None
+  let mut weights_opt : String? = None
+  let mut width_opt : Int32? = None
+  let mut height_opt : Int32? = None
+  let mut divisor_opt : Int32? = None
+  let mut normalize_opt : Bool? = None
+  let mut preserve_alpha = true
+
+  for kv in kvs {
+    let (k, v) = kv
+    match k {
+      "rows" => rows_opt = Some(v)
+      "weights" => weights_opt = Some(v)
+      "width" =>
+        match parse_signed_i32(v) {
+          Some(n) => width_opt = Some(n)
+          None =>
+            return kernel_err(
+              base_span,
+              raw_body,
+              "image: #@image.kernel invalid `width = \{v}` (expected odd positive integer)",
+              needle="width",
+            )
+        }
+      "height" =>
+        match parse_signed_i32(v) {
+          Some(n) => height_opt = Some(n)
+          None =>
+            return kernel_err(
+              base_span,
+              raw_body,
+              "image: #@image.kernel invalid `height = \{v}` (expected odd positive integer)",
+              needle="height",
+            )
+        }
+      "divisor" =>
+        match parse_signed_i32(v) {
+          Some(n) => divisor_opt = Some(n)
+          None =>
+            return kernel_err(
+              base_span,
+              raw_body,
+              "image: #@image.kernel invalid `divisor = \{v}` (expected positive integer)",
+              needle="divisor",
+            )
+        }
+      "normalize" =>
+        match parse_bool_lit(v) {
+          Some(b) => normalize_opt = Some(b)
+          None =>
+            return kernel_err(
+              base_span,
+              raw_body,
+              "image: #@image.kernel invalid `normalize = \{v}` (expected `true` or `false`)",
+              needle="normalize",
+            )
+        }
+      "preserve_alpha" =>
+        match parse_bool_lit(v) {
+          Some(b) => preserve_alpha = b
+          None =>
+            return kernel_err(
+              base_span,
+              raw_body,
+              "image: #@image.kernel invalid `preserve_alpha = \{v}` (expected `true` or `false`)",
+              needle="preserve_alpha",
+            )
+        }
+      _ =>
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel unknown argument '\{k}'",
+          needle=k,
+          note="supported arguments: rows, weights, width, height, divisor, normalize, preserve_alpha",
+        )
+    }
+  }
+
+  let mut width = 0
+  let mut height = 0
+  let weights : Array[Int32] = []
+
+  match rows_opt {
+    Some(rows_raw) => {
+      if weights_opt is Some(_) {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel specify either `rows` or `weights`, not both",
+          needle="weights",
+        )
+      }
+      let matrix = match parse_rows_matrix(rows_raw) {
+        Ok(m) => m
+        Err(e) => return kernel_err(base_span, raw_body, e, needle="rows")
+      }
+      if matrix.is_empty() {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel `rows` cannot be empty",
+          needle="rows",
+        )
+      }
+      height = matrix.length()
+      width = matrix[0].length()
+      if width == 0 {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel row 0 cannot be empty",
+          needle="rows",
+        )
+      }
+      for r in 0..<height {
+        if matrix[r].length() != width {
+          return kernel_err(
+            base_span,
+            raw_body,
+            "image: #@image.kernel jagged matrix: row \{r} has \{matrix[r].length()} columns, expected \{width}",
+            needle="rows",
+            note="every row in a 2D convolution kernel must have identical width",
+          )
+        }
+        for v in matrix[r] {
+          weights.push(v)
+        }
+      }
+      if width_opt is Some(ew) && ew != width {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel explicit `width = \{ew}` does not match matrix width \{width}",
+          needle="width",
+        )
+      }
+      if height_opt is Some(eh) && eh != height {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel explicit `height = \{eh}` does not match matrix height \{height}",
+          needle="height",
+        )
+      }
+    }
+    None => {
+      guard weights_opt is Some(w_raw) else {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel missing `rows` or `weights`",
+        )
+      }
+      let flat = match parse_weight_list(w_raw) {
+        Ok(ws) => ws
+        Err(e) => return kernel_err(base_span, raw_body, e, needle="weights")
+      }
+      guard width_opt is Some(w) && height_opt is Some(h) else {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel flat `weights` requires explicit `width` and `height`",
+          needle="weights",
+        )
+      }
+      width = w
+      height = h
+      if width <= 0 || height <= 0 {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel dimensions must be positive odd integers (got \{width}x\{height})",
+          needle="width",
+        )
+      }
+      if flat.length().to_int64() != width.to_int64() * height.to_int64() {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel weight count \{flat.length()} does not match \{width}x\{height} = \{width.to_int64() * height.to_int64()}",
+          needle="weights",
+        )
+      }
+      for v in flat {
+        weights.push(v)
+      }
+    }
+  }
+
+  let dim_needle = if rows_opt is Some(_) { "rows" } else { "width" }
+  let weight_needle = if rows_opt is Some(_) { "rows" } else { "weights" }
+
+  if width <= 0 || height <= 0 || width % 2 == 0 || height % 2 == 0 {
+    return kernel_err(
+      base_span,
+      raw_body,
+      "image: #@image.kernel requires odd positive dimensions for a unique center tap (got \{width}x\{height})",
+      needle=dim_needle,
+      note="valid convolution dimensions are odd integers in 1..=9 (e.g. 3x3, 5x5, 1x3, 3x1)",
+      suggestion=(
+        "use odd kernel dimensions such as 3x3 or 5x5",
+        "width = 3, height = 3",
+      ),
+    )
+  }
+  if width > 9 || height > 9 {
+    return kernel_err(
+      base_span,
+      raw_body,
+      "image: #@image.kernel dimensions \{width}x\{height} exceed compile-time unroll cap of 9x9",
+      needle=dim_needle,
+      note="use separable 1D passes or runtime convolution for kernels larger than 9x9",
+    )
+  }
+
+  let mut weight_sum64 : Int64 = 0L
+  let mut nonzero_taps = 0
+  for w in weights {
+    weight_sum64 += w.to_int64()
+    if w != 0 {
+      nonzero_taps += 1
+    }
+  }
+  if weight_sum64 > 0x7FFF_FFFFL || weight_sum64 < -0x8000_0000L {
+    return kernel_err(
+      base_span,
+      raw_body,
+      "image: #@image.kernel weight sum \{weight_sum64} overflows Int32",
+      needle=weight_needle,
+      note="reduce kernel weights so the total sum fits within signed 32-bit Int32 range",
+    )
+  }
+  let weight_sum = weight_sum64.to_int()
+  if nonzero_taps == 0 {
+    return kernel_err(
+      base_span,
+      raw_body,
+      "image: #@image.kernel all \{weights.length()} weights are zero",
+      needle=weight_needle,
+      note="a convolution kernel must have at least one non-zero tap",
+    )
+  }
+
+  let normalize = normalize_opt.unwrap_or(divisor_opt is None && weight_sum > 0)
+  let norm_needle = if normalize_opt is Some(_) {
+    "normalize"
+  } else {
+    weight_needle
+  }
+  let divisor = match divisor_opt {
+    Some(d) => {
+      if d == 0 {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel `divisor` cannot be 0 (division by zero)",
+          needle="divisor",
+          suggestion=("set divisor to a positive integer", "divisor = 1"),
+        )
+      }
+      if d < 0 {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel `divisor` must be positive (got \{d})",
+          needle="divisor",
+          note="negate the kernel weights instead of using a negative divisor",
+        )
+      }
+      if normalize && d != weight_sum {
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel `normalize = true` requires `divisor` (\{d}) to equal weight sum (\{weight_sum})",
+          needle="divisor",
+          note="either match `divisor` to the sum of weights or set `normalize = false` for unnormalized/edge kernels",
+          suggestion=("match divisor to weight sum", "divisor = \{weight_sum}"),
+        )
+      }
+      d
+    }
+    None =>
+      if normalize {
+        if weight_sum == 0 {
+          return kernel_err(
+            base_span,
+            raw_body,
+            "image: #@image.kernel cannot normalize a zero-sum kernel (sum = 0)",
+            needle=norm_needle,
+            note="edge-detection kernels like Sobel and Laplacian sum to 0 and must set `normalize = false`",
+            suggestion=(
+              "disable normalization for zero-sum kernel",
+              "normalize = false, divisor = 1",
+            ),
+          )
+        }
+        if weight_sum < 0 {
+          return kernel_err(
+            base_span,
+            raw_body,
+            "image: #@image.kernel cannot normalize a negative-sum kernel (sum = \{weight_sum})",
+            needle=norm_needle,
+            note="negate weights or pass explicit `normalize = false, divisor = 1`",
+          )
+        }
+        weight_sum
+      } else {
+        1
+      }
+  }
+
+  { width, height, weights, weight_sum, divisor, nonzero_taps, preserve_alpha, }
+}
+
+///|
+fn id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn vis_fn_quote(
+  doc_text : String,
+  is_pub : Bool,
+  ty_id : @elab.Ident,
+  method_id : @elab.Ident,
+  params : @elab.Quote,
+  ret_ty : @elab.Quote,
+  body : @elab.Quote,
+) -> @elab.Quote {
+  let doc = @elab.Quote::doc(doc_text)
+  if is_pub {
+    @graft.quote! {
+      $doc
+      pub fn $ty_id::$method_id($params) -> $ret_ty {
+        $body
+      }
+    }
+  } else {
+    @graft.quote! {
+      $doc
+      fn $ty_id::$method_id($params) -> $ret_ty {
+        $body
+      }
+    }
+  }
+}
+
+///|
+fn quote_weighted_accum(
+  acc : String,
+  sample : @elab.Quote,
+  w : Int32,
+) -> @elab.Quote {
+  let a = id(acc)
+  if w == 1 {
+    @graft.quote! { $a += $sample }
+  } else if w == -1 {
+    @graft.quote! { $a -= $sample }
+  } else if w > 0 {
+    @graft.quote! { $a += $w * $sample }
+  } else {
+    let abs_w = -w
+    @graft.quote! { $a -= $abs_w * $sample }
+  }
+}
+
+///|
+fn quote_coord_expr(
+  var_name : String,
+  delta : Int32,
+  limit_var : String,
+) -> @elab.Quote {
+  let v = id(var_name)
+  let lim = id(limit_var)
+  if delta == 0 {
+    @graft.quote! { $v }
+  } else if delta > 0 {
+    @graft.quote! { if $v + $delta >= $lim { $lim - 1 } else { $v + $delta } }
+  } else {
+    let abs_d = -delta
+    @graft.quote! { if $v - $abs_d < 0 { 0 } else { $v - $abs_d } }
+  }
+}
+
+///|
+fn quote_div_clamp_byte(acc : String, divisor : Int32) -> @elab.Quote {
+  let a = id(acc)
+  let val_expr = if divisor == 1 {
+    @graft.quote! { $a }
+  } else {
+    let half = divisor / 2
+    @graft.quote! {
+      if $a >= 0 { ($a + $half) / $divisor } else { ($a - $half) / $divisor }
+    }
+  }
+  @graft.quote! {
+    ({
+      let v = $val_expr
+      if v <= 0 { b'\x00' } else if v >= 255 { b'\xFF' } else { v.to_byte() }
+    })
+  }
+}
+
+///|
+fn quote_div_acc(acc : String, divisor : Int32) -> @elab.Quote {
+  let a = id(acc)
+  if divisor == 1 {
+    @graft.quote! { $a }
+  } else {
+    @graft.quote! { $a / $divisor }
+  }
+}
+
+///|
+fn quote_rgba_taps(
+  spec : KernelSpec,
+  x_var : String,
+  y_var : String,
+) -> Array[@elab.Quote] {
+  let rx = spec.width / 2
+  let ry = spec.height / 2
+  let stmts : Array[@elab.Quote] = []
+  for ky in 0..<spec.height {
+    let dy = ky - ry
+    let mut row_has_nonzero = false
+    for kx in 0..<spec.width {
+      if spec.weights[ky * spec.width + kx] != 0 {
+        row_has_nonzero = true
+        break
+      }
+    }
+    if !row_has_nonzero {
+      continue
+    }
+    let sy_id = id("sy_\{ky}")
+    let y_expr = quote_coord_expr(y_var, dy, "height")
+    stmts.push(@graft.quote! { let $sy_id = $y_expr })
+    for kx in 0..<spec.width {
+      let w = spec.weights[ky * spec.width + kx]
+      if w == 0 {
+        continue
+      }
+      let dx = kx - rx
+      let o_id = id("o_\{ky}_\{kx}")
+      let x_expr = quote_coord_expr(x_var, dx, "width")
+      stmts.push(@graft.quote! { let $o_id = ($sy_id * width + ($x_expr)) * 4 })
+      stmts.push(
+        quote_weighted_accum("sr", @graft.quote! { data[$o_id].to_int() }, w),
+      )
+      stmts.push(
+        quote_weighted_accum(
+          "sg",
+          @graft.quote! { data[$o_id + 1].to_int() },
+          w,
+        ),
+      )
+      stmts.push(
+        quote_weighted_accum(
+          "sb",
+          @graft.quote! { data[$o_id + 2].to_int() },
+          w,
+        ),
+      )
+      if !spec.preserve_alpha {
+        stmts.push(
+          quote_weighted_accum(
+            "sa",
+            @graft.quote! { data[$o_id + 3].to_int() },
+            w,
+          ),
+        )
+      }
+    }
+  }
+  stmts
+}
+
+///|
+fn quote_luma_taps(spec : KernelSpec) -> Array[@elab.Quote] {
+  let rx = spec.width / 2
+  let ry = spec.height / 2
+  let stmts : Array[@elab.Quote] = []
+  for ky in 0..<spec.height {
+    let dy = ky - ry
+    let mut row_has_nonzero = false
+    for kx in 0..<spec.width {
+      if spec.weights[ky * spec.width + kx] != 0 {
+        row_has_nonzero = true
+        break
+      }
+    }
+    if !row_has_nonzero {
+      continue
+    }
+    let sy_id = id("sy_\{ky}")
+    let y_expr = quote_coord_expr("y", dy, "height")
+    stmts.push(@graft.quote! { let $sy_id = $y_expr })
+    for kx in 0..<spec.width {
+      let w = spec.weights[ky * spec.width + kx]
+      if w == 0 {
+        continue
+      }
+      let dx = kx - rx
+      let x_expr = quote_coord_expr("x", dx, "width")
+      stmts.push(
+        quote_weighted_accum(
+          "sl",
+          @graft.quote! { data[$sy_id * width + ($x_expr)].to_int() },
+          w,
+        ),
+      )
+    }
+  }
+  stmts
+}
+
+///|
+fn quote_int_getter(
+  doc_text : String,
+  is_pub : Bool,
+  name : String,
+  method_name : String,
+  val : Int32,
+) -> @elab.Quote {
+  vis_fn_quote(
+    doc_text,
+    is_pub,
+    id(name),
+    id(method_name),
+    @elab.Quote::empty(),
+    @graft.quote! { Int32 },
+    @graft.quote! { $val },
+  )
+}
+
+///|
+fn emit_kernel_quote(
+  name : String,
+  is_pub : Bool,
+  spec : KernelSpec,
+) -> @elab.Quote {
+  let rx = spec.width / 2
+  let ry = spec.height / 2
+  let ty_id = id(name)
+  let weight_lits = spec.weights
+  let sa_decl = if spec.preserve_alpha {
+    @elab.Quote::empty()
+  } else {
+    @graft.quote! { let mut sa = 0 }
+  }
+  let sample_taps = quote_rgba_taps(spec, "cx", "cy")
+  let sr_div = quote_div_acc("sr", spec.divisor)
+  let sg_div = quote_div_acc("sg", spec.divisor)
+  let sb_div = quote_div_acc("sb", spec.divisor)
+  let sample_a = if spec.preserve_alpha {
+    @graft.quote! { data[(cy * width + cx) * 4 + 3].to_int() }
+  } else {
+    quote_div_acc("sa", spec.divisor)
+  }
+  let apply_taps = quote_rgba_taps(spec, "x", "y")
+  let sr_byte = quote_div_clamp_byte("sr", spec.divisor)
+  let sg_byte = quote_div_clamp_byte("sg", spec.divisor)
+  let sb_byte = quote_div_clamp_byte("sb", spec.divisor)
+  let apply_a_byte = if spec.preserve_alpha {
+    @graft.quote! { data[dst + 3] }
+  } else {
+    quote_div_clamp_byte("sa", spec.divisor)
+  }
+  let luma_taps = quote_luma_taps(spec)
+  let sl_byte = quote_div_clamp_byte("sl", spec.divisor)
+
+  let items : Array[@elab.Quote] = [
+    quote_int_getter(
+      "Compile-time validated kernel width (`\{spec.width}`).",
+      is_pub,
+      name,
+      "width",
+      spec.width,
+    ),
+    quote_int_getter(
+      "Compile-time validated kernel height (`\{spec.height}`).",
+      is_pub,
+      name,
+      "height",
+      spec.height,
+    ),
+    quote_int_getter(
+      "Horizontal kernel radius (`\{rx}`).",
+      is_pub,
+      name,
+      "radius_x",
+      rx,
+    ),
+    quote_int_getter(
+      "Vertical kernel radius (`\{ry}`).",
+      is_pub,
+      name,
+      "radius_y",
+      ry,
+    ),
+    quote_int_getter(
+      "Compile-time sum of kernel weights (`\{spec.weight_sum}`).",
+      is_pub,
+      name,
+      "weight_sum",
+      spec.weight_sum,
+    ),
+    quote_int_getter(
+      "Effective kernel normalization divisor (`\{spec.divisor}`).",
+      is_pub,
+      name,
+      "divisor",
+      spec.divisor,
+    ),
+    quote_int_getter(
+      "Count of statically retained non-zero taps (`\{spec.nonzero_taps}` of `\{spec.weights.length()}`).",
+      is_pub,
+      name,
+      "nonzero_taps",
+      spec.nonzero_taps,
+    ),
+    vis_fn_quote(
+      "Row-major integer weights of this kernel.",
+      is_pub,
+      ty_id,
+      id("weights"),
+      @elab.Quote::empty(),
+      @graft.quote! { ReadOnlyArray[Int32] },
+      @graft.quote! { [$*(weight_lits, ", ")] },
+    ),
+    vis_fn_quote(
+      "Evaluates this unrolled \{spec.width}x\{spec.height} kernel at `(x, y)` on straight RGBA8 bytes (clamped border).",
+      is_pub,
+      ty_id,
+      id("sample_rgba8"),
+      @graft.quote! {
+        width : Int32,
+        height : Int32,
+        data : Bytes,
+        x : Int32,
+        y : Int32,
+      },
+      @graft.quote! { (Int32, Int32, Int32, Int32) },
+      @graft.quote! {
+        let expected64 = width.to_int64() * height.to_int64() * 4L
+        if width <= 0 || height <= 0 || expected64 <= 0L || expected64 > 0x7FFF_FFFFL || data.length().to_int64() < expected64 {
+          return (0, 0, 0, 0)
+        }
+        let cx = if x < 0 { 0 } else if x >= width { width - 1 } else { x }
+        let cy = if y < 0 { 0 } else if y >= height { height - 1 } else { y }
+        let mut sr = 0
+        let mut sg = 0
+        let mut sb = 0
+        $sa_decl
+        $*(sample_taps, "\n")
+        ($sr_div, $sg_div, $sb_div, $sample_a)
+      },
+    ),
+    vis_fn_quote(
+      "Applies this statically unrolled \{spec.width}x\{spec.height} kernel (\{spec.nonzero_taps} active tap(s)) to an RGBA8 buffer.",
+      is_pub,
+      ty_id,
+      id("apply_rgba8"),
+      @graft.quote! {
+        width : Int32,
+        height : Int32,
+        data : Bytes,
+      },
+      @graft.quote! { Bytes },
+      @graft.quote! {
+        let expected64 = width.to_int64() * height.to_int64() * 4L
+        if width <= 0 || height <= 0 || expected64 <= 0L || expected64 > 0x7FFF_FFFFL || data.length().to_int64() < expected64 {
+          return b""
+        }
+        let out = FixedArray::make(expected64.to_int(), b'\x00')
+        for y in 0..<height {
+          for x in 0..<width {
+            let mut sr = 0
+            let mut sg = 0
+            let mut sb = 0
+            $sa_decl
+            $*(apply_taps, "\n")
+            let dst = (y * width + x) * 4
+            out[dst] = $sr_byte
+            out[dst + 1] = $sg_byte
+            out[dst + 2] = $sb_byte
+            out[dst + 3] = $apply_a_byte
+          }
+        }
+        Bytes::from_array(out)
+      },
+    ),
+    vis_fn_quote(
+      "Applies this statically unrolled \{spec.width}x\{spec.height} kernel (\{spec.nonzero_taps} active tap(s)) to a Luma8 buffer.",
+      is_pub,
+      ty_id,
+      id("apply_luma8"),
+      @graft.quote! {
+        width : Int32,
+        height : Int32,
+        data : Bytes,
+      },
+      @graft.quote! { Bytes },
+      @graft.quote! {
+        let expected64 = width.to_int64() * height.to_int64()
+        if width <= 0 || height <= 0 || expected64 <= 0L || expected64 > 0x7FFF_FFFFL || data.length().to_int64() < expected64 {
+          return b""
+        }
+        let out = FixedArray::make(expected64.to_int(), b'\x00')
+        for y in 0..<height {
+          for x in 0..<width {
+            let mut sl = 0
+            $*(luma_taps, "\n")
+            out[y * width + x] = $sl_byte
+          }
+        }
+        Bytes::from_array(out)
+      },
+    ),
+  ]
+  @elab.Quote::items(items)
+}
+
+///|
+/// Compile-time validated convolution kernel attribute macro (`#@image.kernel(...)`).
+///
+/// Validates odd kernel dimensions (`1..=9`), matrix rectangularity, weight sums,
+/// normalization consistency, and non-zero divisors, then emits statically
+/// unrolled, zero-tap-pruned `apply_rgba8`, `apply_luma8`, and `sample_rgba8`
+/// functions on the annotated struct.
+#graft.decl_elab("kernel")
+pub fn macro_kernel(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error(
+        "image: #@image.kernel must be attached to a struct declaration",
+      ),
+    )
+  }
+  let base_span = if args.span.is_empty() { span } else { args.span }
+  let raw_body = args.raw
+  let (name, is_pub) = match target {
+    Struct(sv) => {
+      if !sv.type_params.is_empty() {
+        let joined = sv.type_params.join(", ")
+        return kernel_err(
+          base_span,
+          raw_body,
+          "image: #@image.kernel cannot be attached to generic struct '\{sv.name}' (type parameters: \{joined})",
+          note="convolution kernel marker structs must be concrete zero-parameter types",
+          suggestion=(
+            "remove generic type parameters",
+            "pub(all) struct \{sv.name} {}",
+          ),
+        )
+      }
+      (sv.name, sv.vis.is_pub())
+    }
+    Enum(ev) =>
+      return kernel_err(
+        base_span,
+        raw_body,
+        "image: #@image.kernel can only be attached to a struct, got 'enum' on '\{ev.name}'",
+      )
+    _ =>
+      return kernel_err(
+        base_span,
+        raw_body,
+        "image: #@image.kernel must be attached to a struct declaration",
+      )
+  }
+  let spec = parse_and_validate_kernel(base_span, raw_body)
+  let items = emit_kernel_quote(name, is_pub, spec)
+  let detail = "kernel(\{name}, \{spec.width}x\{spec.height}, sum=\{spec.weight_sum}, div=\{spec.divisor}, taps=\{spec.nonzero_taps})"
+  @elab.DeclOut::items(items, detail~)
+}

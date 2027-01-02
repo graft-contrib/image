@@ -1,0 +1,7 @@
+export_macros = "./plugin"
+mbt_compat = "strict"
+
+uses {
+  "graft-lang/x/fmt/plugin" @fmt,
+  "graft-contrib/image/internal/macros" @img_gen,
+}

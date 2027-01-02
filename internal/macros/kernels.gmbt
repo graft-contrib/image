@@ -1,0 +1,1156 @@
+///|
+/// Compile-time `graft/vm` macro generators for `graft-contrib/image`.
+///
+/// Eliminates mechanical duplication across `core`, `png`, `jpeg`, `qoi`,
+/// `ops`, and root `image` while emitting MoonBit code with preserved `///` docstrings.
+
+///|
+fn id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn core_sym(sym : String) -> @elab.Ident {
+  @elab.Ident::pkg("graft-contrib/image/core", sym)
+}
+
+///|
+fn quote_qualified_fn(raw_ref : String) -> @elab.Quote {
+  if raw_ref.has_prefix("@") {
+    match raw_ref.find(".") {
+      Some(dot) if dot > 1 && dot + 1 < raw_ref.length() => {
+        let pkg_alias = raw_ref.clamped_view(start=1, end=dot).to_owned()
+        let sym = raw_ref.clamped_view(
+          start=dot + 1,
+          end=raw_ref.length(),
+        ).to_owned()
+        let target_pkg = match pkg_alias {
+          "png" => Some("graft-contrib/image/png")
+          "jpeg" => Some("graft-contrib/image/jpeg")
+          "qoi" => Some("graft-contrib/image/qoi")
+          "core" => Some("graft-contrib/image/core")
+          _ => None
+        }
+        match target_pkg {
+          Some(pkg) => {
+            let fn_id = @elab.Ident::pkg(pkg, sym)
+            return @graft.quote! { $fn_id }
+          }
+          None => {
+            let raw_id = id(raw_ref)
+            return @graft.quote! { $raw_id }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let fn_id = id(raw_ref)
+  @graft.quote! { $fn_id }
+}
+
+///|
+fn parse_semi_entries(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(";") {
+    let entry = part.to_owned().trim().to_owned()
+    if !entry.is_empty() {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///|
+fn[T] diag_err(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note? : String,
+) -> T raise @elab.ElabFail {
+  let diag = match note {
+    Some(n) => @elab.Diag::error(msg, span~).with_note(n)
+    None => @elab.Diag::error(msg, span~)
+  }
+  raise @elab.ElabFail::Failed(diag)
+}
+
+///|
+fn require_const_expr(site : @elab.DeclSite, macro_label : String) -> (
+  String,
+  @elab.Span,
+) raise @elab.ElabFail {
+  match site {
+    ConstExpr(raw_body~, span~, ..) => (raw_body, span)
+    Attr(span~, ..) | ConstTag(span~, ..) | ItemMacro(span~, ..) =>
+      diag_err(
+        "\{macro_label} must be invoked as `const _ = \{macro_label} { ... }`",
+        span~,
+      )
+  }
+}
+
+///|
+/// Generates `pub fn ImageError::<fn_name>(msg : String) -> ImageError`
+/// convenience constructors from `fn_name: Variant;` entries.
+#graft.decl_elab("error_ctors")
+pub fn macro_error_ctors(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.error_ctors!")
+  let entries = parse_semi_entries(raw_body)
+  if entries.is_empty() {
+    return diag_err(
+      "@img_gen.error_ctors! requires at least one `fn_name: Variant;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard entry.find(":") is Some(idx) else {
+      return diag_err(
+        "@img_gen.error_ctors! missing ':' in entry '\{entry}'",
+        span~,
+        note="expected format `fn_name: Variant;`",
+      )
+    }
+    let fn_name = entry.clamped_view(
+      start=0,
+      end=idx,
+    ).to_owned().trim().to_owned()
+    let variant = entry.clamped_view(
+      start=idx + 1,
+      end=entry.length(),
+    ).to_owned().trim().to_owned()
+    if fn_name.is_empty() || variant.is_empty() {
+      return diag_err(
+        "@img_gen.error_ctors! invalid entry '\{entry}'",
+        span~,
+        note="both function name and variant must be non-empty",
+      )
+    }
+    let fn_id = id(fn_name)
+    let var_id = id(variant)
+    items.push(
+      @graft.quote! {
+        pub fn ImageError::$fn_id(msg : String) -> ImageError {
+          $var_id(msg)
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="error_ctors (\{entries.length()} constructor(s))",
+  )
+}
+
+///|
+/// Generates `Image::to_rgb8`, `Image::to_bgra8`, and `Image::to_premul_rgba8`
+/// channel-packing / swizzling / premultiplication converters with preserved
+/// `///` docstrings.
+#graft.decl_elab("pixel_converters")
+pub fn macro_pixel_converters(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.pixel_converters!")
+  let targets = parse_semi_entries(raw_body)
+  if targets.is_empty() {
+    return diag_err(
+      "@img_gen.pixel_converters! expects targets from `rgb8; bgra8; premul_rgba8;`",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for t in targets {
+    match t {
+      "rgb8" => {
+        let doc = @elab.Quote::doc(
+          "Converts this image into packed `Rgb8` format (dropping alpha).",
+        )
+        items.push(
+          @graft.quote! {
+            $doc
+            pub fn Image::to_rgb8(self : Image) -> Image {
+              if self.format is Rgb8 {
+                return self
+              }
+              let rgba = self.to_rgba8()
+              let count = self.width * self.height
+              let out = FixedArray::make(count * 3, b'\x00')
+              for i in 0..<count {
+                let s = i * 4
+                let d = i * 3
+                out[d] = rgba.data[s]
+                out[d + 1] = rgba.data[s + 1]
+                out[d + 2] = rgba.data[s + 2]
+              }
+              {
+                width: self.width,
+                height: self.height,
+                format: Rgb8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+      }
+      "bgra8" => {
+        let doc = @elab.Quote::doc("Converts this image into `Bgra8` format.")
+        items.push(
+          @graft.quote! {
+            $doc
+            pub fn Image::to_bgra8(self : Image) -> Image {
+              if self.format is Bgra8 {
+                return self
+              }
+              let rgba = self.to_rgba8()
+              let count = self.width * self.height
+              let out = FixedArray::make(count * 4, b'\x00')
+              for i in 0..<count {
+                let o = i * 4
+                out[o] = rgba.data[o + 2]
+                out[o + 1] = rgba.data[o + 1]
+                out[o + 2] = rgba.data[o]
+                out[o + 3] = rgba.data[o + 3]
+              }
+              {
+                width: self.width,
+                height: self.height,
+                format: Bgra8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+      }
+      "premul_rgba8" => {
+        let doc = @elab.Quote::doc(
+          "Converts this image into premultiplied `PremulRgba8` format.",
+        )
+        items.push(
+          @graft.quote! {
+            $doc
+            pub fn Image::to_premul_rgba8(self : Image) -> Image {
+              if self.format is PremulRgba8 {
+                return self
+              }
+              let rgba = self.to_rgba8()
+              let count = self.width * self.height
+              let out = FixedArray::make(count * 4, b'\x00')
+              for i in 0..<count {
+                let o = i * 4
+                let a = rgba.data[o + 3].to_int()
+                if a == 0 {
+                  continue
+                }
+                if a >= 255 {
+                  out[o] = rgba.data[o]
+                  out[o + 1] = rgba.data[o + 1]
+                  out[o + 2] = rgba.data[o + 2]
+                  out[o + 3] = b'\xFF'
+                } else {
+                  out[o] = premul_channel(rgba.data[o].to_int(), a)
+                  out[o + 1] = premul_channel(rgba.data[o + 1].to_int(), a)
+                  out[o + 2] = premul_channel(rgba.data[o + 2].to_int(), a)
+                  out[o + 3] = a.to_byte()
+                }
+              }
+              {
+                width: self.width,
+                height: self.height,
+                format: PremulRgba8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+      }
+      _ =>
+        return diag_err(
+          "@img_gen.pixel_converters! unknown target '\{t}'",
+          span~,
+          note="supported targets: rgb8, bgra8, premul_rgba8",
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="pixel_converters (\{targets.length()} converter(s))",
+  )
+}
+
+///|
+/// Generates 4 branch-free specialized SHM/DRM row swizzlers across
+/// `(swap_rb, force_opaque)` so `normalize_shm_to_bgra` hoists format branching
+/// completely outside the per-pixel inner loop.
+#graft.decl_elab("shm_swizzlers")
+pub fn macro_shm_swizzlers(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.shm_swizzlers!")
+  let raw = raw_body.trim().to_owned()
+  if !raw.is_empty() && raw != "bgra32" {
+    return diag_err(
+      "@img_gen.shm_swizzlers! unknown profile '\{raw}' (expected 'bgra32' or empty)",
+      span~,
+    )
+  }
+  let specs : Array[(String, Bool, Bool)] = [
+    ("shm_copy_row", false, false),
+    ("shm_copy_row_opaque", false, true),
+    ("shm_swap_row", true, false),
+    ("shm_swap_row_opaque", true, true),
+  ]
+  let items : Array[@elab.Quote] = []
+  for spec in specs {
+    let (fname, swap_rb, force_opaque) = spec
+    let fn_id = id(fname)
+    let c0 = if swap_rb {
+      @graft.quote! { raw[off + 2] }
+    } else {
+      @graft.quote! { raw[off] }
+    }
+    let c2 = if swap_rb {
+      @graft.quote! { raw[off] }
+    } else {
+      @graft.quote! { raw[off + 2] }
+    }
+    let c3 = if force_opaque {
+      @graft.quote! { b'\xFF' }
+    } else {
+      @graft.quote! { raw[off + 3] }
+    }
+    items.push(
+      @graft.quote! {
+        fn $fn_id(
+          raw : Bytes,
+          row_off : Int32,
+          width : Int32,
+          out : FixedArray[Byte],
+          dst_base : Int32,
+        ) -> Unit {
+          for x in 0..<width {
+            let off = row_off + x * 4
+            let d = dst_base + x * 4
+            out[d] = $c0
+            out[d + 1] = raw[off + 1]
+            out[d + 2] = $c2
+            out[d + 3] = $c3
+          }
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="shm_swizzlers (4 specialized 32bpp row kernels)",
+  )
+}
+
+///|
+/// Generates big-endian binary I/O helpers (`push_be_u32`, `read_be_u32_bytes`,
+/// `read_be_u16`) shared across `png`, `qoi`, and `jpeg` codecs.
+#graft.decl_elab("be_io")
+pub fn macro_be_io(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.be_io!")
+  let ops = parse_semi_entries(raw_body)
+  if ops.is_empty() {
+    return diag_err(
+      "@img_gen.be_io! requires at least one of `push_u32; read_u32; read_u16;`",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for op in ops {
+    match op {
+      "push_u32" =>
+        items.push(
+          @graft.quote! {
+            fn push_be_u32(out : Array[Byte], v : UInt32) -> Unit {
+              out.push(((v >> 24) & 0xFFU).reinterpret_as_int().to_byte())
+              out.push(((v >> 16) & 0xFFU).reinterpret_as_int().to_byte())
+              out.push(((v >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+              out.push((v & 0xFFU).reinterpret_as_int().to_byte())
+            }
+          },
+        )
+      "read_u32" =>
+        items.push(
+          @graft.quote! {
+            fn read_be_u32_bytes(data : Bytes, off : Int32) -> UInt32 {
+              (data[off].to_int().reinterpret_as_uint() << 24) |
+              (data[off + 1].to_int().reinterpret_as_uint() << 16) |
+              (data[off + 2].to_int().reinterpret_as_uint() << 8) |
+              data[off + 3].to_int().reinterpret_as_uint()
+            }
+          },
+        )
+      "read_u16" =>
+        items.push(
+          @graft.quote! {
+            fn read_be_u16(data : Bytes, off : Int32) -> Int32 {
+              (data[off].to_int() << 8) | data[off + 1].to_int()
+            }
+          },
+        )
+      _ =>
+        return diag_err(
+          "@img_gen.be_io! unknown helper '\{op}'",
+          span~,
+          note="supported helpers: push_u32, read_u32, read_u16",
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="be_io (\{ops.length()} helper(s))",
+  )
+}
+
+///|
+priv enum PngUnfilterKind {
+  NoneFilter
+  SubFilter
+  UpFilter
+  AvgFilter
+  PaethFilter
+}
+
+///|
+fn quote_png_unfilter_row(
+  uname : String,
+  kind : PngUnfilterKind,
+) -> @elab.Quote {
+  let fn_id = id("unfilter_row_\{uname}")
+  let body = match kind {
+    NoneFilter => @graft.quote! { cur[i] = raw[raw_pos + i] }
+    SubFilter =>
+      @graft.quote! {
+        let a = if i >= bpp { cur[i - bpp].to_int() } else { 0 }
+        cur[i] = ((raw[raw_pos + i].to_int() + a) & 0xFF).to_byte()
+      }
+    UpFilter =>
+      @graft.quote! {
+        cur[i] = ((raw[raw_pos + i].to_int() + prev[i].to_int()) & 0xFF).to_byte()
+      }
+    AvgFilter =>
+      @graft.quote! {
+        let a = if i >= bpp { cur[i - bpp].to_int() } else { 0 }
+        let b = prev[i].to_int()
+        cur[i] = ((raw[raw_pos + i].to_int() + ((a + b) >> 1)) & 0xFF).to_byte()
+      }
+    PaethFilter =>
+      @graft.quote! {
+        let a = if i >= bpp { cur[i - bpp].to_int() } else { 0 }
+        let b = prev[i].to_int()
+        let c = if i >= bpp { prev[i - bpp].to_int() } else { 0 }
+        cur[i] = ((raw[raw_pos + i].to_int() + paeth_predictor(a, b, c)) & 0xFF).to_byte()
+      }
+  }
+  @graft.quote! {
+    fn $fn_id(
+      raw : Bytes,
+      raw_pos : Int32,
+      row_bytes : Int32,
+      bpp : Int32,
+      cur : FixedArray[Byte],
+      prev : FixedArray[Byte],
+    ) -> Unit {
+      let _ = bpp
+      let _ = prev
+      for i in 0..<row_bytes {
+        $body
+      }
+    }
+  }
+}
+
+///|
+priv enum PngCandKind {
+  CandSub
+  CandUp
+  CandPaeth
+}
+
+///|
+fn quote_png_filter_candidate(
+  kind : PngCandKind,
+  update_best_cost : Bool,
+) -> @elab.Quote {
+  let diff_stmts = match kind {
+    CandSub =>
+      @graft.quote! {
+        let a = if i >= 4 { cur[i - 4].to_int() } else { 0 }
+        let d : Int32 = (cur[i].to_int() - a) & 0xff
+      }
+    CandUp =>
+      @graft.quote! {
+        let b = prev[i].to_int()
+        let d : Int32 = (cur[i].to_int() - b) & 0xff
+      }
+    CandPaeth =>
+      @graft.quote! {
+        let a = if i >= 4 { cur[i - 4].to_int() } else { 0 }
+        let b = prev[i].to_int()
+        let c = if i >= 4 { prev[i - 4].to_int() } else { 0 }
+        let d : Int32 = (cur[i].to_int() - paeth_predictor(a, b, c)) & 0xff
+      }
+  }
+  let best_cost_stmt = if update_best_cost {
+    @graft.quote! { best_cost = cost }
+  } else {
+    @elab.Quote::empty()
+  }
+  let filter_byte = match kind {
+    CandSub => @graft.quote! { b'\x01' }
+    CandUp => @graft.quote! { b'\x02' }
+    CandPaeth => @graft.quote! { b'\x04' }
+  }
+  @graft.quote! {
+    cost = 0
+    for i in 0..<row_bytes {
+      $diff_stmts
+      cand[i] = d.to_byte()
+      cost = cost + abs_signed_byte_cost(d)
+    }
+    if cost < best_cost {
+      $best_cost_stmt
+      best_filter = $filter_byte
+      for i in 0..<row_bytes {
+        best[i] = cand[i]
+      }
+    }
+  }
+}
+
+///|
+/// Generates branch-free PNG scanline filter & unfilter kernels:
+/// - `unfilter_png_row` dispatching to 5 dedicated inner loops (0..4) with zero
+///   per-byte filter-type branching,
+/// - `filter_rgba_scanlines` evaluating None/Sub/Up/Paeth from a unified pass
+///   template,
+/// - `decode` / `decode_local` and `decode_png_rgba` / `decode_png_rgba_local`.
+#graft.decl_elab("png_scanline_filters")
+pub fn macro_png_scanline_filters(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(
+    site,
+    "@img_gen.png_scanline_filters!",
+  )
+  let raw = raw_body.trim().to_owned()
+  if !raw.is_empty() && raw != "rfc2083" {
+    return diag_err(
+      "@img_gen.png_scanline_filters! expected 'rfc2083' or empty body (got '\{raw}')",
+      span~,
+    )
+  }
+  let image_ty = core_sym("Image")
+  let err_ty = core_sym("ImageError")
+  let cand_sub = quote_png_filter_candidate(CandSub, true)
+  let cand_up = quote_png_filter_candidate(CandUp, true)
+  let cand_paeth = quote_png_filter_candidate(CandPaeth, false)
+  let filter_doc = @elab.Quote::doc(
+    "Applies adaptive PNG scanline filtering (evaluating None, Sub, Up, Paeth)\nto straight RGBA8 pixel bytes.",
+  )
+  let decode_doc = @elab.Quote::doc(
+    "Decodes an RFC 2083 PNG into a straight-alpha `Rgba8` `@core.Image`.",
+  )
+  let decode_local_doc = @elab.Quote::doc(
+    "Decodes a PNG image into an `@core.Image` (`Rgba8`) using only worker-local\nCRC-32 and inflate tables with zero module-level `let` heap globals.\nSafe to call concurrently inside `braid` worker threads.",
+  )
+  let decode_rgba_doc = @elab.Quote::doc(
+    "Decodes an RFC 2083 PNG image into straight RGBA8 bytes `(width, height, rgba)`.\n\nSupports color types `0` (Grayscale), `2` (RGB), `3` (Indexed w/ `PLTE`),\n`4` (Grayscale+Alpha), and `6` (RGBA); bit depths `1/2/4/8/16`; `tRNS`\ntransparency; Adam7 interlacing; stored/fixed/dynamic Inflate; and verifies\nevery chunk CRC-32 and zlib Adler-32 checksum.",
+  )
+  let decode_rgba_local_doc = @elab.Quote::doc(
+    "Decodes an RFC 2083 PNG image into straight RGBA8 bytes `(width, height, rgba)`\nusing only worker-local CRC-32 and inflate tables with zero module-level\n`let` heap globals. Safe to call concurrently inside `braid` worker threads.",
+  )
+  let items : Array[@elab.Quote] = [
+    quote_png_unfilter_row("none", NoneFilter),
+    quote_png_unfilter_row("sub", SubFilter),
+    quote_png_unfilter_row("up", UpFilter),
+    quote_png_unfilter_row("avg", AvgFilter),
+    quote_png_unfilter_row("paeth", PaethFilter),
+    @graft.quote! {
+      fn unfilter_png_row(
+        filter_type : Int32,
+        raw : Bytes,
+        raw_pos : Int32,
+        row_bytes : Int32,
+        bpp : Int32,
+        cur : FixedArray[Byte],
+        prev : FixedArray[Byte],
+      ) -> Unit raise $err_ty {
+        match filter_type {
+          0 => unfilter_row_none(raw, raw_pos, row_bytes, bpp, cur, prev)
+          1 => unfilter_row_sub(raw, raw_pos, row_bytes, bpp, cur, prev)
+          2 => unfilter_row_up(raw, raw_pos, row_bytes, bpp, cur, prev)
+          3 => unfilter_row_avg(raw, raw_pos, row_bytes, bpp, cur, prev)
+          4 => unfilter_row_paeth(raw, raw_pos, row_bytes, bpp, cur, prev)
+          _ => raise $err_ty::corrupt_data("invalid PNG filter type: " + filter_type.to_string())
+        }
+      }
+    },
+    @graft.quote! {
+      $filter_doc
+      fn filter_rgba_scanlines(
+        width : Int32,
+        height : Int32,
+        rgba : Bytes,
+      ) -> Array[Byte] {
+        let row_bytes = width * 4
+        let out : Array[Byte] = Array(capacity=height * (1 + row_bytes))
+        let cur = FixedArray::make(row_bytes, b'\x00')
+        let prev = FixedArray::make(row_bytes, b'\x00')
+        let cand = FixedArray::make(row_bytes, b'\x00')
+        let best = FixedArray::make(row_bytes, b'\x00')
+        for y in 0..<height {
+          let src_row = y * row_bytes
+          for i in 0..<row_bytes {
+            cur[i] = rgba[src_row + i]
+          }
+          let mut best_filter = b'\x00'
+          let mut best_cost = 0
+          for i in 0..<row_bytes {
+            best[i] = cur[i]
+            best_cost = best_cost + abs_signed_byte_cost(cur[i].to_int())
+          }
+          let mut cost = 0
+          $cand_sub
+          $cand_up
+          $cand_paeth
+          out.push(best_filter)
+          for i in 0..<row_bytes {
+            out.push(best[i])
+            prev[i] = cur[i]
+          }
+        }
+        out
+      }
+    },
+    @graft.quote! {
+      $decode_doc
+      pub fn decode(data : Bytes) -> $image_ty raise $err_ty {
+        let (w, h, rgba) = decode_png_rgba(data)
+        { width: w, height: h, format: Rgba8, data: rgba, }
+      }
+    },
+    @graft.quote! {
+      $decode_local_doc
+      pub fn decode_local(data : Bytes) -> $image_ty raise $err_ty {
+        let (w, h, rgba) = decode_png_rgba_local(data)
+        { width: w, height: h, format: Rgba8, data: rgba, }
+      }
+    },
+    @graft.quote! {
+      $decode_rgba_doc
+      pub fn decode_png_rgba(
+        data : Bytes,
+      ) -> (Int32, Int32, Bytes) raise $err_ty {
+        decode_png_rgba_impl(data, false)
+      }
+    },
+    @graft.quote! {
+      $decode_rgba_local_doc
+      pub fn decode_png_rgba_local(
+        data : Bytes,
+      ) -> (Int32, Int32, Bytes) raise $err_ty {
+        decode_png_rgba_impl(data, true)
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="png_scanline_filters (5 unfilters + adaptive encoder + decode entrypoints)",
+  )
+}
+
+///|
+/// Generates unrolled 8-point separable 1D IDCT row/column passes and the
+/// shared Huffman DC coefficient decoder for `image/jpeg`.
+#graft.decl_elab("jpeg_idct_passes")
+pub fn macro_jpeg_idct_passes(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.jpeg_idct_passes!")
+  let raw = raw_body.trim().to_owned()
+  if !raw.is_empty() && raw != "8x8" {
+    return diag_err(
+      "@img_gen.jpeg_idct_passes! expected '8x8' or empty body (got '\{raw}')",
+      span~,
+    )
+  }
+  let err_ty = core_sym("ImageError")
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      fn decode_dc_diff(
+        br : BitReader,
+        dct : HuffTable,
+        err_msg : String,
+      ) -> Int32 raise $err_ty {
+        let s = match br.decode_huff(dct) {
+          Some(v) => v
+          None => raise $err_ty::corrupt_data(err_msg)
+        }
+        if s > 0 { receive_extend(br.read_bits(s), s) } else { 0 }
+      }
+    },
+    @graft.quote! {
+      fn idct_8x8(
+        coeffs : FixedArray[Int32],
+        coeff_off : Int32,
+        qt : FixedArray[Int32],
+        out : FixedArray[Int32],
+        out_stride : Int32,
+        out_x : Int32,
+        out_y : Int32,
+      ) -> Unit {
+        let tmp = FixedArray::make(64, 0.0)
+        let dq = FixedArray::make(64, 0.0)
+        for k in 0..<64 {
+          dq[k] = (coeffs[coeff_off + k] * qt[k]).to_double()
+        }
+        for y in 0..<8 {
+          let row = y * 8
+          for x in 0..<8 {
+            let mut sum = 0.0
+            for u in 0..<8 {
+              let c = dq[row + u]
+              if c != 0.0 {
+                sum += c * idct_cos[u * 8 + x]
+              }
+            }
+            tmp[row + x] = sum
+          }
+        }
+        for x in 0..<8 {
+          for y in 0..<8 {
+            let mut sum = 0.0
+            for v in 0..<8 {
+              let c = tmp[v * 8 + x]
+              if c != 0.0 {
+                sum += c * idct_cos[v * 8 + y]
+              }
+            }
+            let p = (sum + 128.5).to_int()
+            let clamped = if p < 0 { 0 } else if p > 255 { 255 } else { p }
+            out[(out_y + y) * out_stride + (out_x + x)] = clamped
+          }
+        }
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="jpeg_idct_passes (8x8 IDCT + shared DC decoder)",
+  )
+}
+
+///|
+/// Generates QOI 64-entry hash-index store and end-marker writers.
+#graft.decl_elab("qoi_index_ops")
+pub fn macro_qoi_index_ops(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.qoi_index_ops!")
+  let raw = raw_body.trim().to_owned()
+  if !raw.is_empty() && raw != "v1" {
+    return diag_err(
+      "@img_gen.qoi_index_ops! expected 'v1' or empty body (got '\{raw}')",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      fn qoi_store_index(
+        index : FixedArray[Int32],
+        idx : Int32,
+        r : Int32,
+        g : Int32,
+        b : Int32,
+        a : Int32,
+      ) -> Unit {
+        index[idx] = r
+        index[idx + 1] = g
+        index[idx + 2] = b
+        index[idx + 3] = a
+      }
+    },
+    @graft.quote! {
+      fn qoi_push_end_marker(out : Array[Byte]) -> Unit {
+        for _ in 0..<7 {
+          out.push(b'\x00')
+        }
+        out.push(b'\x01')
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="qoi_index_ops (index store + end marker)",
+  )
+}
+
+///|
+fn quote_dither_taps(
+  taps : Array[(Int32, Int32, Double, Double?)],
+) -> Array[@elab.Quote] {
+  let out : Array[@elab.Quote] = []
+  for tap in taps {
+    let (dx, dy, num, den_opt) = tap
+    let x_expr = if dx == 0 {
+      @graft.quote! { x }
+    } else if dx > 0 {
+      @graft.quote! { x + $dx }
+    } else {
+      let neg_dx = -dx
+      @graft.quote! { x - $neg_dx }
+    }
+    let y_expr = if dy == 0 {
+      @graft.quote! { y }
+    } else {
+      @graft.quote! { y + $dy }
+    }
+    let weight_expr = match den_opt {
+      Some(den) => @graft.quote! { $num / $den }
+      None => @graft.quote! { $num }
+    }
+    out.push(
+      @graft.quote! { diffuse_tap(buf, w, h, $x_expr, $y_expr, er, eg, eb, $weight_expr) },
+    )
+  }
+  out
+}
+
+///|
+/// Generates separable 1D box-blur horizontal/vertical passes, RGBA point-filter
+/// transforms (`grayscale`, `sepia`, `brightness_contrast`), and unrolled
+/// Floyd-Steinberg / Atkinson error-diffusion tap kernels for `image/ops`.
+#graft.decl_elab("ops_kernels")
+pub fn macro_ops_kernels(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.ops_kernels!")
+  let parts = parse_semi_entries(raw_body)
+  if parts.is_empty() {
+    return diag_err(
+      "@img_gen.ops_kernels! requires at least one of `box_blur_passes; point_filters; dither_taps;`",
+      span~,
+    )
+  }
+  let image_ty = core_sym("Image")
+  let items : Array[@elab.Quote] = []
+  for part in parts {
+    match part {
+      "box_blur_passes" => {
+        let dirs : Array[(String, Bool)] = [("h", true), ("v", false)]
+        for dir in dirs {
+          let (tag, is_horiz) = dir
+          let fn_id = id("box_blur_pass_\{tag}")
+          let sample_offset = if is_horiz {
+            @graft.quote! {
+              let sx = clamp_i32(x + d, 0, w - 1)
+              let o = (y * w + sx) * 4
+            }
+          } else {
+            @graft.quote! {
+              let sy = clamp_i32(y + d, 0, h - 1)
+              let o = (sy * w + x) * 4
+            }
+          }
+          items.push(
+            @graft.quote! {
+              fn $fn_id(
+                src : FixedArray[Byte],
+                dst : FixedArray[Byte],
+                w : Int32,
+                h : Int32,
+                r : Int32,
+                ksize : Int32,
+              ) -> Unit {
+                for y in 0..<h {
+                  for x in 0..<w {
+                    let mut sr = 0
+                    let mut sg = 0
+                    let mut sb = 0
+                    let mut sa = 0
+                    for d in -r..<=r {
+                      $sample_offset
+                      sr += src[o].to_int()
+                      sg += src[o + 1].to_int()
+                      sb += src[o + 2].to_int()
+                      sa += src[o + 3].to_int()
+                    }
+                    let o = (y * w + x) * 4
+                    dst[o] = (sr / ksize).to_byte()
+                    dst[o + 1] = (sg / ksize).to_byte()
+                    dst[o + 2] = (sb / ksize).to_byte()
+                    dst[o + 3] = (sa / ksize).to_byte()
+                  }
+                }
+              }
+            },
+          )
+        }
+      }
+      "point_filters" => {
+        let gray_doc = @elab.Quote::doc(
+          "Converts `img` to perceptual grayscale (preserving alpha).",
+        )
+        let sepia_doc = @elab.Quote::doc(
+          "Applies a sepia tone blend (`amount` in `[0.0, 1.0]`).",
+        )
+        let bc_doc = @elab.Quote::doc(
+          "Scales brightness and contrast around midpoint `128`.",
+        )
+        items.push(
+          @graft.quote! {
+            $gray_doc
+            pub fn grayscale(img : $image_ty) -> $image_ty {
+              let src = img.to_rgba8()
+              let count = src.width * src.height
+              let out = FixedArray::make(count * 4, b'\x00')
+              for i in 0..<count {
+                let o = i * 4
+                let l = 0.2126 * src.data[o].to_int().to_double() +
+                  0.7152 * src.data[o + 1].to_int().to_double() +
+                  0.0722 * src.data[o + 2].to_int().to_double()
+                let g = clamp_u8_f64(l)
+                out[o] = g
+                out[o + 1] = g
+                out[o + 2] = g
+                out[o + 3] = src.data[o + 3]
+              }
+              {
+                width: src.width,
+                height: src.height,
+                format: Rgba8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            $sepia_doc
+            pub fn sepia(img : $image_ty, amount : Double) -> $image_ty {
+              let src = img.to_rgba8()
+              let k = clamp_f64(amount, 0.0, 1.0)
+              let inv = 1.0 - k
+              let count = src.width * src.height
+              let out = FixedArray::make(count * 4, b'\x00')
+              for i in 0..<count {
+                let o = i * 4
+                let r = src.data[o].to_int().to_double()
+                let g = src.data[o + 1].to_int().to_double()
+                let b = src.data[o + 2].to_int().to_double()
+                let sr = 0.393 * r + 0.769 * g + 0.189 * b
+                let sg = 0.349 * r + 0.686 * g + 0.168 * b
+                let sb = 0.272 * r + 0.534 * g + 0.131 * b
+                out[o] = clamp_u8_f64(r * inv + sr * k)
+                out[o + 1] = clamp_u8_f64(g * inv + sg * k)
+                out[o + 2] = clamp_u8_f64(b * inv + sb * k)
+                out[o + 3] = src.data[o + 3]
+              }
+              {
+                width: src.width,
+                height: src.height,
+                format: Rgba8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            $bc_doc
+            pub fn brightness_contrast(
+              img : $image_ty,
+              brightness~ : Double = 1.0,
+              contrast~ : Double = 1.0,
+            ) -> $image_ty {
+              let src = img.to_rgba8()
+              let count = src.width * src.height
+              let out = FixedArray::make(count * 4, b'\x00')
+              for i in 0..<count {
+                let o = i * 4
+                let r = (src.data[o].to_int().to_double() * brightness - 128.0) * contrast + 128.0
+                let g = (src.data[o + 1].to_int().to_double() * brightness - 128.0) * contrast + 128.0
+                let b = (src.data[o + 2].to_int().to_double() * brightness - 128.0) * contrast + 128.0
+                out[o] = clamp_u8_f64(r)
+                out[o + 1] = clamp_u8_f64(g)
+                out[o + 2] = clamp_u8_f64(b)
+                out[o + 3] = src.data[o + 3]
+              }
+              {
+                width: src.width,
+                height: src.height,
+                format: Rgba8,
+                data: Bytes::from_array(out),
+              }
+            }
+          },
+        )
+      }
+      "dither_taps" => {
+        let fs_taps : Array[(Int32, Int32, Double, Double?)] = [
+          (1, 0, 7.0, Some(16.0)),
+          (-1, 1, 3.0, Some(16.0)),
+          (0, 1, 5.0, Some(16.0)),
+          (1, 1, 1.0, Some(16.0)),
+        ]
+        let atk_taps : Array[(Int32, Int32, Double, Double?)] = [
+          (1, 0, 0.125, None),
+          (2, 0, 0.125, None),
+          (-1, 1, 0.125, None),
+          (0, 1, 0.125, None),
+          (1, 1, 0.125, None),
+          (0, 2, 0.125, None),
+        ]
+        let fs_stmts = quote_dither_taps(fs_taps)
+        let atk_stmts = quote_dither_taps(atk_taps)
+        items.push(
+          @graft.quote! {
+            fn diffuse_tap(
+              buf : FixedArray[Double],
+              w : Int32,
+              h : Int32,
+              x : Int32,
+              y : Int32,
+              er : Double,
+              eg : Double,
+              eb : Double,
+              weight : Double,
+            ) -> Unit {
+              if x >= 0 && x < w && y >= 0 && y < h {
+                let idx3 = (y * w + x) * 3
+                buf[idx3] = buf[idx3] + er * weight
+                buf[idx3 + 1] = buf[idx3 + 1] + eg * weight
+                buf[idx3 + 2] = buf[idx3 + 2] + eb * weight
+              }
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn apply_dither_error(
+              dither : DitherMode,
+              buf : FixedArray[Double],
+              w : Int32,
+              h : Int32,
+              x : Int32,
+              y : Int32,
+              er : Double,
+              eg : Double,
+              eb : Double,
+            ) -> Unit {
+              match dither {
+                None => ()
+                FloydSteinberg => {
+                  $*(fs_stmts, "\n")
+                }
+                Atkinson => {
+                  $*(atk_stmts, "\n")
+                }
+              }
+            }
+          },
+        )
+      }
+      _ =>
+        return diag_err(
+          "@img_gen.ops_kernels! unknown section '\{part}'",
+          span~,
+          note="supported sections: box_blur_passes, point_filters, dither_taps",
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="ops_kernels (\{parts.length()} section(s))",
+  )
+}
+
+///|
+/// Generates root `decode` and `decode_local` magic-sniffed codec dispatchers
+/// from a single table, preserving `///` docstrings.
+#graft.decl_elab("codec_dispatch")
+pub fn macro_codec_dispatch(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (raw_body, span) = require_const_expr(site, "@img_gen.codec_dispatch!")
+  let entries = parse_semi_entries(raw_body)
+  if entries.is_empty() {
+    return diag_err(
+      "@img_gen.codec_dispatch! requires entries `fn_name: png_fn;`",
+      span~,
+    )
+  }
+  let detect_fn = core_sym("detect_format")
+  let err_ty = core_sym("ImageError")
+  let jpeg_decode = @elab.Ident::pkg("graft-contrib/image/jpeg", "decode")
+  let qoi_decode = @elab.Ident::pkg("graft-contrib/image/qoi", "decode")
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard entry.find(":") is Some(idx) else {
+      return diag_err(
+        "@img_gen.codec_dispatch! missing ':' in entry '\{entry}'",
+        span~,
+      )
+    }
+    let fn_name = entry.clamped_view(
+      start=0,
+      end=idx,
+    ).to_owned().trim().to_owned()
+    let png_fn = entry.clamped_view(
+      start=idx + 1,
+      end=entry.length(),
+    ).to_owned().trim().to_owned()
+    if fn_name.is_empty() || png_fn.is_empty() {
+      return diag_err(
+        "@img_gen.codec_dispatch! empty name/target in '\{entry}'",
+        span~,
+      )
+    }
+    let doc = @elab.Quote::doc(
+      if fn_name == "decode_local" {
+        "Decodes an image from magic-sniffed bytes (`PNG`, `JPEG`, `QOI`, `PPM P6`)\nusing worker-local tables for PNG decoding so it is safe to run inside\n`braid` worker threads without racing on dynamic-RC module globals."
+      } else {
+        "Decodes an image from magic-sniffed bytes (`PNG`, `JPEG`, `QOI`, `PPM P6`)."
+      },
+    )
+    let fn_id = id(fn_name)
+    let png_target = quote_qualified_fn(png_fn)
+    items.push(
+      @graft.quote! {
+        $doc
+        pub fn $fn_id(data : Bytes) -> Image raise ImageError {
+          match $detect_fn(data) {
+            Png => $png_target(data)
+            Jpeg => $jpeg_decode(data)
+            Qoi => $qoi_decode(data)
+            Ppm => decode_ppm_p6(data)
+            Webp => raise $err_ty::unsupported("WebP decoding not implemented")
+            Svg => raise $err_ty::unsupported("SVG rasterization is external")
+            Unknown => raise $err_ty::invalid_header("unrecognized image format")
+          }
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="codec_dispatch (\{entries.length()} dispatcher(s))",
+  )
+}

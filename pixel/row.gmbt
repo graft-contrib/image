@@ -1,0 +1,238 @@
+///|
+/// Structural `NamedTuple`, `FromStruct`, `All`, and `@tuple.Pick` channel and
+/// image-metadata row combinators.
+
+///|
+/// Channel sample normalization protocol used by `All[R, ChannelSample]` and
+/// `All[FromStruct[T], ChannelSample]` structural channel combinators.
+pub(open) trait ChannelSample {
+  fn to_unit_f64(Self) -> Double
+  fn from_unit_f64(Double) -> Self
+}
+
+///|
+pub impl ChannelSample for Byte with fn to_unit_f64(self) {
+  self.to_int().to_double() / 255.0
+}
+
+///|
+pub impl ChannelSample for Byte with fn from_unit_f64(v) {
+  unit_to_byte(v)
+}
+
+///|
+pub impl ChannelSample for Int32 with fn to_unit_f64(self) {
+  self.to_double() / 255.0
+}
+
+///|
+pub impl ChannelSample for Int32 with fn from_unit_f64(v) {
+  let n = (clamp_unit_f64(v) * 255.0 + 0.5).to_int()
+  if n <= 0 { 0 } else if n >= 255 { 255 } else { n }
+}
+
+///|
+pub impl ChannelSample for Float with fn to_unit_f64(self) {
+  self.to_double()
+}
+
+///|
+pub impl ChannelSample for Float with fn from_unit_f64(v) {
+  Float::from_double(clamp_unit_f64(v))
+}
+
+///|
+pub impl ChannelSample for Double with fn to_unit_f64(self) {
+  self
+}
+
+///|
+pub impl ChannelSample for Double with fn from_unit_f64(v) {
+  clamp_unit_f64(v)
+}
+
+///|
+/// Typed raster metadata record usable with `FromStruct[ImageMeta]` and `@tuple.Pick`.
+#derive(Eq, Debug)
+pub(all) struct ImageMeta {
+  width : Int32
+  height : Int32
+  channels : Int32
+  bytes_per_pixel : Int32
+  has_alpha : Bool
+}
+
+///|
+/// Extracts compile-time-derived `ImageMeta` from any `TypedImage[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] meta_of(img : TypedImage[Fmt]) -> ImageMeta {
+  {
+    width: img.width,
+    height: img.height,
+    channels: channels_of[Fmt](),
+    bytes_per_pixel: bytes_per_pixel_of[Fmt](),
+    has_alpha: has_alpha_of[Fmt](),
+  }
+}
+
+///|
+/// Compile-time channel count of any `NamedTuple` pixel row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] channel_count_of_row() -> Int32 {
+  @tuple.size_of[R]()
+}
+
+///|
+/// Returns the declared channel names of any `NamedTuple` pixel row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] channel_names_of_row() -> Array[String] {
+  @tuple.field_names[R]()
+}
+
+///|
+/// Relational projection picking keys `Ks` from any pixel or
+/// metadata `NamedTuple` row `R` via `@tuple.Pick[R, Ks]`.
+#graft.monomorph
+pub fn[R : NamedTuple, Ks : Tuple] pick_channels(
+  row : R,
+) -> @tuple.Pick[R, Ks] {
+  @tuple.pick[R, Ks](row)
+}
+
+///|
+/// Projects the `("r", "g", "b")` channels out of any RGB/RGBA `NamedTuple` row.
+#graft.monomorph
+pub fn[R : NamedTuple] pick_rgb(row : R) -> @tuple.Pick[R, ("r", "g", "b")] {
+  @tuple.pick[R, ("r", "g", "b")](row)
+}
+
+///|
+/// Projects keys `Ks` directly from any accessible `pub(all) struct` `T`
+/// (pixel structs, `@color.Color`, `ImageMeta`) via `FromStruct[T]` + `@tuple.Pick`.
+#graft.monomorph
+pub fn[T, Ks : Tuple] pick_struct_fields(
+  value : T,
+) -> @tuple.Pick[FromStruct[T], Ks] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.pick[R, Ks](@tuple.from_struct(value))
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::pick_struct_fields requires an accessible record struct",
+      )
+  }
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] push_row_units(
+  row : R,
+  out : Array[Double],
+) -> Unit where All[R, ChannelSample] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      out.push(ChannelSample::to_unit_f64(v))
+      push_row_units[Rest](rest, out)
+    }
+  }
+}
+
+///|
+/// Projects every channel in any `NamedTuple` pixel row `R` into `[0.0, 1.0]`
+/// `Double` values via `All[R, ChannelSample]`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_to_units(
+  row : R,
+) -> Array[Double] where All[R, ChannelSample] {
+  let out : Array[Double] = []
+  push_row_units[R](row, out)
+  out
+}
+
+///|
+/// Channel-wise linear interpolation across any `NamedTuple` pixel
+/// row `R` (`#(r~, g~, b~, a~)`, `#(r~, g~, b~)`, `#(l~)`, or custom rows).
+#graft.monomorph
+pub fn[R : NamedTuple] lerp_channel_row(
+  a : R,
+  b : R,
+  t : Double,
+) -> R where All[R, ChannelSample] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (va, ra) = @tuple.split_head(a)
+      let (vb, rb) = @tuple.split_head(b)
+      let k = clamp_unit_f64(t)
+      let u = ChannelSample::to_unit_f64(va) * (1.0 - k) +
+        ChannelSample::to_unit_f64(vb) * k
+      let blended : V = ChannelSample::from_unit_f64(u)
+      @tuple.cons_named[K](blended, lerp_channel_row[Rest](ra, rb, k))
+    }
+  }
+}
+
+///|
+/// Channel-wise gain scaling across any `NamedTuple` pixel row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] scale_channel_row(
+  row : R,
+  gain : Double,
+) -> R where All[R, ChannelSample] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      let scaled : V = ChannelSample::from_unit_f64(
+        ChannelSample::to_unit_f64(v) * gain,
+      )
+      @tuple.cons_named[K](scaled, scale_channel_row[Rest](rest, gain))
+    }
+  }
+}
+
+///|
+/// Projects every channel of any accessible `pub(all) struct` pixel `T`
+/// (including `@color.Color` and user-defined HDR structs) into `[0.0, 1.0]`
+/// units via `FromStruct[T]` + `All`.
+#graft.monomorph
+pub fn[T] struct_to_channel_units(
+  pixel : T,
+) -> Array[Double] where All[FromStruct[T], ChannelSample] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => row_to_units[R](@tuple.from_struct(pixel))
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::struct_to_channel_units requires an accessible record struct",
+      )
+  }
+}
+
+///|
+/// Linearly interpolates any accessible `pub(all) struct` pixel `T` (such as
+/// `@color.Color`) field-by-field via `FromStruct[T]` + `All[FromStruct[T], ChannelSample]`.
+#graft.monomorph
+pub fn[T] lerp_pixel_struct(
+  a : T,
+  b : T,
+  t : Double,
+) -> T where All[FromStruct[T], ChannelSample] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      @tuple.to_struct[T](
+        lerp_channel_row[R](@tuple.from_struct(a), @tuple.from_struct(b), t),
+      )
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::lerp_pixel_struct requires an accessible record struct",
+      )
+  }
+}
+
+///|
+/// Returns the declared channel names of any accessible `pub(all) struct` pixel `T`.
+#graft.monomorph
+pub fn[T] pixel_struct_channels() -> Array[String] {
+  @tuple.struct_field_names[T]()
+}

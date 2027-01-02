@@ -1,0 +1,7 @@
+// Public API exposes Graft-only features (match types, const generics, using/given capabilities, NamedTuple/FromStruct/All rows).
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/image/core",
+  "graft-lang/std/tuple",
+}

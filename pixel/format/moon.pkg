@@ -1,0 +1,17 @@
+import {
+  "graft-contrib/image",
+  "graft-contrib/image/core",
+  "graft-contrib/image/pixel",
+  "graft-contrib/image/png",
+  "graft-contrib/image/qoi",
+}
+
+import {
+  "graft-contrib/image/core",
+  "graft-contrib/image/pixel",
+  "graft-contrib/image/pixel/format",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

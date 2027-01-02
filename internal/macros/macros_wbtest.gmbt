@@ -1,0 +1,131 @@
+///|
+fn make_const_site(name : String, raw_body : String) -> @elab.DeclSite {
+  ConstExpr(
+    macro_alias="img_gen",
+    name~,
+    const_name="_",
+    is_pub=false,
+    delim="brace",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn dispatch_macro(
+  name : String,
+  raw_body : String,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/image")
+  let site = make_const_site(name, raw_body)
+  match name {
+    "error_ctors" => macro_error_ctors(ctx, site)
+    "pixel_converters" => macro_pixel_converters(ctx, site)
+    "shm_swizzlers" => macro_shm_swizzlers(ctx, site)
+    "png_scanline_filters" => macro_png_scanline_filters(ctx, site)
+    "jpeg_idct_passes" => macro_jpeg_idct_passes(ctx, site)
+    "ops_kernels" => macro_ops_kernels(ctx, site)
+    "codec_dispatch" => macro_codec_dispatch(ctx, site)
+    "qoi_index_ops" => macro_qoi_index_ops(ctx, site)
+    "be_io" => macro_be_io(ctx, site)
+    _ => raise @elab.ElabFail::error("unknown macro \{name}")
+  }
+}
+
+///|
+test "internal macros emit valid code and reject malformed specs" {
+  let valid_cases : Array[#(
+    name : String,
+    body : String,
+    snippets : Array[String],
+  )] = [
+    #(
+      name = "error_ctors",
+      body = "invalid_header: InvalidHeader; unsupported: Unsupported;",
+      snippets = [
+        "pub fn ImageError::invalid_header",
+        "pub fn ImageError::unsupported",
+      ],
+    ),
+    #(
+      name = "pixel_converters",
+      body = "rgb8; bgra8; premul_rgba8;",
+      snippets = [
+        "pub fn Image::to_rgb8",
+        "pub fn Image::to_bgra8",
+        "pub fn Image::to_premul_rgba8",
+      ],
+    ),
+    #(
+      name = "shm_swizzlers",
+      body = "bgra32",
+      snippets = ["fn shm_copy_row(", "fn shm_swap_row_opaque("],
+    ),
+    #(
+      name = "png_scanline_filters",
+      body = "rfc2083",
+      snippets = ["fn unfilter_row_paeth(", "fn filter_rgba_scanlines("],
+    ),
+    #(
+      name = "jpeg_idct_passes",
+      body = "8x8",
+      snippets = ["fn decode_dc_diff(", "fn idct_8x8("],
+    ),
+    #(
+      name = "ops_kernels",
+      body = "box_blur_passes; point_filters; dither_taps;",
+      snippets = [
+        "fn box_blur_pass_h(",
+        "fn apply_dither_error(",
+        "pub fn grayscale(",
+      ],
+    ),
+    #(
+      name = "codec_dispatch",
+      body = "decode: @png.decode; decode_local: @png.decode_local;",
+      snippets = ["pub fn decode(", "pub fn decode_local("],
+    ),
+    #(
+      name = "qoi_index_ops",
+      body = "v1",
+      snippets = ["fn qoi_store_index(", "fn qoi_push_end_marker("],
+    ),
+    #(
+      name = "be_io",
+      body = "push_u32; read_u32;",
+      snippets = ["fn push_be_u32(", "fn read_be_u32_bytes("],
+    ),
+  ]
+  for c in valid_cases {
+    let out = dispatch_macro(c.name, c.body)
+    let code = match out {
+      Items(items~, ..) | Replace(items) => items.render_debug()
+    }
+    for snippet in c.snippets {
+      assert_true(code.contains(snippet))
+    }
+  }
+
+  let invalid_cases : Array[#(
+    name : String,
+    body : String,
+    expected : String,
+  )] = [
+    #(name = "error_ctors", body = "bad_entry", expected = "missing ':'"),
+    #(name = "pixel_converters", body = "cmyk8;", expected = "unknown target"),
+    #(name = "jpeg_idct_passes", body = "16x16", expected = "expected '8x8'"),
+    #(name = "qoi_index_ops", body = "v2", expected = "expected 'v1'"),
+    #(name = "be_io", body = "read_u64;", expected = "unknown helper"),
+  ]
+  for c in invalid_cases {
+    let err_msg = try {
+      let _ = dispatch_macro(c.name, c.body)
+      ""
+    } catch {
+      @elab.ElabFail::Failed(diag) => diag.message
+      _ => ""
+    }
+    assert_true(err_msg.contains(c.expected))
+  }
+}

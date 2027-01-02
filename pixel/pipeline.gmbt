@@ -1,0 +1,1237 @@
+///|
+/// Pixel pipeline kernels and `#graft.monomorph`
+/// entrypoints (`new_typed`, `get_pixel`, `sample_at`, `filled`, `from_pixels`,
+/// `from_core`, `to_core`, `convert`, `map_pixels`, `blend_with`, `convolve`,
+/// `resample`).
+
+///|
+#doc(hidden)
+pub fn clamp_unit_f64(v : Double) -> Double {
+  if !(v > 0.0) {
+    0.0
+  } else if v >= 1.0 { 1.0 } else { v }
+}
+
+///|
+#doc(hidden)
+pub fn clamp_u8(v : Double) -> Byte {
+  if !(v > 0.0) {
+    return b'\x00'
+  }
+  if v >= 255.0 {
+    return b'\xFF'
+  }
+  let n = (v + 0.5).to_int()
+  if n <= 0 {
+    b'\x00'
+  } else if n >= 255 { b'\xFF' } else { n.to_byte() }
+}
+
+///|
+#doc(hidden)
+pub fn unit_to_byte(v : Double) -> Byte {
+  clamp_u8(clamp_unit_f64(v) * 255.0)
+}
+
+///|
+#doc(hidden)
+pub fn byte_to_unit(b : Byte) -> Double {
+  b.to_int().to_double() / 255.0
+}
+
+///|
+#doc(hidden)
+pub fn read_f32_le(data : Bytes, off : Int32) -> Float {
+  let bits : UInt32 = data[off].to_int().reinterpret_as_uint() |
+    (data[off + 1].to_int().reinterpret_as_uint() << 8) |
+    (data[off + 2].to_int().reinterpret_as_uint() << 16) |
+    (data[off + 3].to_int().reinterpret_as_uint() << 24)
+  Float::reinterpret_from_uint(bits)
+}
+
+///|
+#doc(hidden)
+pub fn write_f32_le(out : FixedArray[Byte], off : Int32, v : Float) -> Unit {
+  let bits : UInt32 = v.reinterpret_as_uint()
+  out[off] = (bits & 0xFFU).reinterpret_as_int().to_byte()
+  out[off + 1] = ((bits >> 8) & 0xFFU).reinterpret_as_int().to_byte()
+  out[off + 2] = ((bits >> 16) & 0xFFU).reinterpret_as_int().to_byte()
+  out[off + 3] = ((bits >> 24) & 0xFFU).reinterpret_as_int().to_byte()
+}
+
+///|
+#doc(hidden)
+pub fn luma_u8(r : Byte, g : Byte, b : Byte) -> Byte {
+  let l = 0.2126 * r.to_int().to_double() + 0.7152 * g.to_int().to_double() +
+    0.0722 * b.to_int().to_double()
+  clamp_u8(l)
+}
+
+///|
+#doc(hidden)
+pub fn premul_u8(c : Byte, a : Byte) -> Byte {
+  let ci = c.to_int()
+  let ai = a.to_int()
+  ((ci * ai + 127) / 255).to_byte()
+}
+
+///|
+#doc(hidden)
+pub fn unpremul_u8(c : Byte, a : Byte) -> Byte {
+  let ai = a.to_int()
+  if ai <= 0 {
+    b'\x00'
+  } else if ai >= 255 {
+    c
+  } else {
+    let v = (c.to_int() * 255 + ai / 2) / ai
+    if v >= 255 { b'\xFF' } else { v.to_byte() }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn checked_alloc_bytes(
+  width : Int32,
+  height : Int32,
+  bpp : Int32,
+) -> Int32 raise @core.ImageError {
+  if width <= 0 || height <= 0 {
+    raise @core.ImageError::invalid_dimensions(
+      "invalid typed image dimensions \{width}x\{height}",
+    )
+  }
+  let total64 = width.to_int64() * height.to_int64() * bpp.to_int64()
+  if total64 <= 0L || total64 > 0x7FFF_FFFFL {
+    raise @core.ImageError::invalid_dimensions(
+      "typed image dimensions overflow \{width}x\{height}",
+    )
+  }
+  total64.to_int()
+}
+
+///|
+#doc(hidden)
+pub fn validate_typed_buffer(
+  width : Int32,
+  height : Int32,
+  bpp : Int32,
+  data : Bytes,
+) -> Unit raise @core.ImageError {
+  let expected = checked_alloc_bytes(width, height, bpp)
+  if data.length() < expected {
+    raise @core.ImageError::corrupt_data(
+      "typed image buffer too short: got \{data.length()}, expected \{expected}",
+    )
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] new_typed_raw(
+  width : Int32,
+  height : Int32,
+  bpp : Int32,
+  data : Bytes,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  validate_typed_buffer(width, height, bpp, data)
+  TypedImage::from_raw(width, height, data)
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] new_typed_checked_raw(
+  width : Int32,
+  height : Int32,
+  bpp : Int32,
+  data : Bytes,
+  budget : DecodeBudget,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  let expected = check_budget(width, height, bpp, budget)
+  if data.length() < expected {
+    raise @core.ImageError::corrupt_data(
+      "typed image buffer too short: got \{data.length()}, expected \{expected}",
+    )
+  }
+  TypedImage::from_raw(width, height, data)
+}
+
+///|
+#doc(hidden)
+pub fn check_pixels_len(
+  width : Int32,
+  height : Int32,
+  bpp : Int32,
+  actual_len : Int32,
+) -> (Int32, Int32) raise @core.ImageError {
+  let byte_len = checked_alloc_bytes(width, height, bpp)
+  let total = width * height
+  if actual_len < total {
+    raise @core.ImageError::corrupt_data(
+      "not enough pixels: got \{actual_len}, expected \{total}",
+    )
+  }
+  (byte_len, total)
+}
+
+///|
+fn read_unit_raw(fmt_tag : Int32, data : Bytes, idx : Int32) -> (
+  Double,
+  Double,
+  Double,
+  Double,
+) {
+  match fmt_tag {
+    0 => {
+      let o = idx * 4
+      (
+        byte_to_unit(data[o]),
+        byte_to_unit(data[o + 1]),
+        byte_to_unit(data[o + 2]),
+        byte_to_unit(data[o + 3]),
+      )
+    }
+    1 => {
+      let o = idx * 3
+      (
+        byte_to_unit(data[o]),
+        byte_to_unit(data[o + 1]),
+        byte_to_unit(data[o + 2]),
+        1.0,
+      )
+    }
+    2 => {
+      let l = byte_to_unit(data[idx])
+      (l, l, l, 1.0)
+    }
+    3 => {
+      let o = idx * 16
+      (
+        read_f32_le(data, o).to_double(),
+        read_f32_le(data, o + 4).to_double(),
+        read_f32_le(data, o + 8).to_double(),
+        read_f32_le(data, o + 12).to_double(),
+      )
+    }
+    _ => {
+      let o = idx * 4
+      let a = data[o + 3]
+      (
+        byte_to_unit(unpremul_u8(data[o], a)),
+        byte_to_unit(unpremul_u8(data[o + 1], a)),
+        byte_to_unit(unpremul_u8(data[o + 2], a)),
+        byte_to_unit(a),
+      )
+    }
+  }
+}
+
+///|
+fn write_unit_raw(
+  fmt_tag : Int32,
+  out : FixedArray[Byte],
+  idx : Int32,
+  r : Double,
+  g : Double,
+  b : Double,
+  a : Double,
+) -> Unit {
+  match fmt_tag {
+    0 => {
+      let o = idx * 4
+      out[o] = unit_to_byte(r)
+      out[o + 1] = unit_to_byte(g)
+      out[o + 2] = unit_to_byte(b)
+      out[o + 3] = unit_to_byte(a)
+    }
+    1 => {
+      let o = idx * 3
+      out[o] = unit_to_byte(r)
+      out[o + 1] = unit_to_byte(g)
+      out[o + 2] = unit_to_byte(b)
+    }
+    2 => {
+      let l = 0.2126 * clamp_unit_f64(r) + 0.7152 * clamp_unit_f64(g) +
+        0.0722 * clamp_unit_f64(b)
+      out[idx] = unit_to_byte(l)
+    }
+    3 => {
+      let o = idx * 16
+      write_f32_le(out, o, Float::from_double(r))
+      write_f32_le(out, o + 4, Float::from_double(g))
+      write_f32_le(out, o + 8, Float::from_double(b))
+      write_f32_le(out, o + 12, Float::from_double(a))
+    }
+    _ => {
+      let o = idx * 4
+      let ab = unit_to_byte(a)
+      out[o] = premul_u8(unit_to_byte(r), ab)
+      out[o + 1] = premul_u8(unit_to_byte(g), ab)
+      out[o + 2] = premul_u8(unit_to_byte(b), ab)
+      out[o + 3] = ab
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] from_core_raw(
+  dst_tag : Int32,
+  img : @core.Image,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  validate_typed_buffer(
+    img.width,
+    img.height,
+    img.format.bytes_per_pixel(),
+    img.data,
+  )
+  let dst_bpp = match dst_tag {
+    0 => 4
+    1 => 3
+    2 => 1
+    3 => 16
+    _ => 4
+  }
+  let byte_len = checked_alloc_bytes(img.width, img.height, dst_bpp)
+  match dst_tag {
+    0 => {
+      let r = img.to_rgba8()
+      TypedImage::from_raw(r.width, r.height, r.data)
+    }
+    1 => {
+      let r = img.to_rgb8()
+      TypedImage::from_raw(r.width, r.height, r.data)
+    }
+    2 => {
+      let rgba = img.to_rgba8()
+      let count = rgba.width * rgba.height
+      let out = FixedArray::make(byte_len, b'\x00')
+      for i in 0..<count {
+        let o = i * 4
+        out[i] = luma_u8(rgba.data[o], rgba.data[o + 1], rgba.data[o + 2])
+      }
+      TypedImage::from_raw(rgba.width, rgba.height, Bytes::from_array(out))
+    }
+    3 => {
+      let rgba = img.to_rgba8()
+      let count = rgba.width * rgba.height
+      let out = FixedArray::make(byte_len, b'\x00')
+      for i in 0..<count {
+        let s = i * 4
+        let d = i * 16
+        write_f32_le(out, d, Float::from_double(byte_to_unit(rgba.data[s])))
+        write_f32_le(
+          out,
+          d + 4,
+          Float::from_double(byte_to_unit(rgba.data[s + 1])),
+        )
+        write_f32_le(
+          out,
+          d + 8,
+          Float::from_double(byte_to_unit(rgba.data[s + 2])),
+        )
+        write_f32_le(
+          out,
+          d + 12,
+          Float::from_double(byte_to_unit(rgba.data[s + 3])),
+        )
+      }
+      TypedImage::from_raw(rgba.width, rgba.height, Bytes::from_array(out))
+    }
+    _ => {
+      let p = img.to_premul_rgba8()
+      TypedImage::from_raw(p.width, p.height, p.data)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn to_core_raw(
+  src_tag : Int32,
+  width : Int32,
+  height : Int32,
+  data : Bytes,
+) -> @core.Image {
+  match src_tag {
+    0 => { width, height, format: @core.PixelFormat::Rgba8, data, }
+    1 => { width, height, format: @core.PixelFormat::Rgb8, data, }
+    2 => { width, height, format: @core.PixelFormat::Luma8, data, }
+    3 => {
+      let total = width * height
+      let out = FixedArray::make(total * 4, b'\x00')
+      for i in 0..<total {
+        let (r, g, b, a) = read_unit_raw(3, data, i)
+        write_unit_raw(0, out, i, r, g, b, a)
+      }
+      {
+        width,
+        height,
+        format: @core.PixelFormat::Rgba8,
+        data: Bytes::from_array(out),
+      }
+    }
+    _ => { width, height, format: @core.PixelFormat::PremulRgba8, data, }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Dst] convert_raw(
+  src_tag : Int32,
+  dst_tag : Int32,
+  dst_bpp : Int32,
+  width : Int32,
+  height : Int32,
+  data : Bytes,
+) -> TypedImage[Dst] raise @core.ImageError {
+  let byte_len = checked_alloc_bytes(width, height, dst_bpp)
+  let total = width * height
+  let out = FixedArray::make(byte_len, b'\x00')
+  for i in 0..<total {
+    let (r, g, b, a) = read_unit_raw(src_tag, data, i)
+    write_unit_raw(dst_tag, out, i, r, g, b, a)
+  }
+  TypedImage::from_raw(width, height, Bytes::from_array(out))
+}
+
+///|
+#doc(hidden)
+pub fn blend_channel(mode : BlendMode, d : Double, s : Double) -> Double {
+  match mode {
+    Normal => s
+    Multiply => d * s
+    Screen => 1.0 - (1.0 - d) * (1.0 - s)
+    Overlay =>
+      if d < 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) }
+    Additive => clamp_unit_f64(d + s)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] blend_with_raw(
+  fmt_tag : Int32,
+  bpp : Int32,
+  dst_w : Int32,
+  dst_h : Int32,
+  dst_data : Bytes,
+  src_w : Int32,
+  src_h : Int32,
+  src_data : Bytes,
+  mode : BlendMode,
+  opacity : Double,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  if dst_w != src_w || dst_h != src_h {
+    raise @core.ImageError::invalid_dimensions(
+      "blend_with dimension mismatch: dst=\{dst_w}x\{dst_h} vs src=\{src_w}x\{src_h}",
+    )
+  }
+  let byte_len = checked_alloc_bytes(dst_w, dst_h, bpp)
+  let op = clamp_unit_f64(opacity)
+  let total = dst_w * dst_h
+  let out = FixedArray::make(byte_len, b'\x00')
+  for i in 0..<total {
+    let (dr, dg, db, da) = read_unit_raw(fmt_tag, dst_data, i)
+    let (sr, sg, sb, sa0) = read_unit_raw(fmt_tag, src_data, i)
+    let da_c = clamp_unit_f64(da)
+    let sa = clamp_unit_f64(sa0 * op)
+    let br = blend_channel(mode, dr, sr)
+    let bg = blend_channel(mode, dg, sg)
+    let bb = blend_channel(mode, db, sb)
+    let out_a = sa + da_c * (1.0 - sa)
+    if out_a <= 1.0e-6 {
+      write_unit_raw(fmt_tag, out, i, 0.0, 0.0, 0.0, 0.0)
+    } else {
+      let inv_a = 1.0 / out_a
+      let cs_r = (1.0 - da_c) * sr + da_c * br
+      let cs_g = (1.0 - da_c) * sg + da_c * bg
+      let cs_b = (1.0 - da_c) * sb + da_c * bb
+      let cr = (sa * cs_r + da_c * (1.0 - sa) * dr) * inv_a
+      let cg = (sa * cs_g + da_c * (1.0 - sa) * dg) * inv_a
+      let cb = (sa * cs_b + da_c * (1.0 - sa) * db) * inv_a
+      write_unit_raw(fmt_tag, out, i, cr, cg, cb, out_a)
+    }
+  }
+  TypedImage::from_raw(dst_w, dst_h, Bytes::from_array(out))
+}
+
+///|
+#doc(hidden)
+pub fn gaussian_1d_weights(radius : Int32) -> ReadOnlyArray[Double] {
+  match radius {
+    1 => [0.25, 0.5, 0.25]
+    2 => [0.0625, 0.25, 0.375, 0.25, 0.0625]
+    _ => [0.015625, 0.09375, 0.234375, 0.3125, 0.234375, 0.09375, 0.015625]
+  }
+}
+
+///|
+#doc(hidden)
+pub fn box_1d_weights(radius : Int32) -> ReadOnlyArray[Double] {
+  match radius {
+    1 => [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    2 => [0.2, 0.2, 0.2, 0.2, 0.2]
+    _ =>
+      [
+        1.0 / 7.0,
+        1.0 / 7.0,
+        1.0 / 7.0,
+        1.0 / 7.0,
+        1.0 / 7.0,
+        1.0 / 7.0,
+        1.0 / 7.0,
+      ]
+  }
+}
+
+///|
+#doc(hidden)
+pub fn sobel_smooth_weights(radius : Int32) -> ReadOnlyArray[Double] {
+  match radius {
+    1 => [1.0, 2.0, 1.0]
+    2 => [1.0, 4.0, 6.0, 4.0, 1.0]
+    _ => [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0]
+  }
+}
+
+///|
+#doc(hidden)
+pub fn sobel_diff_weights(radius : Int32) -> ReadOnlyArray[Double] {
+  match radius {
+    1 => [-1.0, 0.0, 1.0]
+    2 => [-1.0, -2.0, 0.0, 2.0, 1.0]
+    _ => [-1.0, -4.0, -5.0, 0.0, 5.0, 4.0, 1.0]
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] convolve_raw(
+  fmt_tag : Int32,
+  bpp : Int32,
+  w : Int32,
+  h : Int32,
+  data : Bytes,
+  radius : Int32,
+  kind : KernelKind,
+  border : BorderMode,
+) -> TypedImage[Fmt] {
+  let total = w * h
+  let out = FixedArray::make(total * bpp, b'\x00')
+  let tmp_r = FixedArray::make(total, 0.0)
+  let tmp_g = FixedArray::make(total, 0.0)
+  let tmp_b = FixedArray::make(total, 0.0)
+  let tmp_a = FixedArray::make(total, 0.0)
+  match kind {
+    Sharpen => {
+      let gw = gaussian_1d_weights(radius)
+      for y in 0..<h {
+        for x in 0..<w {
+          let mut sr = 0.0
+          let mut sg = 0.0
+          let mut sb = 0.0
+          let mut d = -radius
+          while d <= radius {
+            let wt = gw[d + radius]
+            let sx = resolve_coord_with(x + d, w, border)
+            let (pr, pg, pb, _) = read_unit_raw(fmt_tag, data, y * w + sx)
+            sr += pr * wt
+            sg += pg * wt
+            sb += pb * wt
+            d += 1
+          }
+          let idx = y * w + x
+          tmp_r[idx] = sr
+          tmp_g[idx] = sg
+          tmp_b[idx] = sb
+        }
+      }
+      for y in 0..<h {
+        for x in 0..<w {
+          let mut br = 0.0
+          let mut bg = 0.0
+          let mut bb = 0.0
+          let mut d = -radius
+          while d <= radius {
+            let wt = gw[d + radius]
+            let sy = resolve_coord_with(y + d, h, border)
+            let idx = sy * w + x
+            br += tmp_r[idx] * wt
+            bg += tmp_g[idx] * wt
+            bb += tmp_b[idx] * wt
+            d += 1
+          }
+          let idx = y * w + x
+          let (or, og, ob, oa) = read_unit_raw(fmt_tag, data, idx)
+          write_unit_raw(
+            fmt_tag,
+            out,
+            idx,
+            clamp_unit_f64(2.0 * or - br),
+            clamp_unit_f64(2.0 * og - bg),
+            clamp_unit_f64(2.0 * ob - bb),
+            oa,
+          )
+        }
+      }
+    }
+    _ => {
+      let (hw, vw, abs_scale) = match kind {
+        Box => (box_1d_weights(radius), box_1d_weights(radius), 0.0)
+        Gaussian =>
+          (gaussian_1d_weights(radius), gaussian_1d_weights(radius), 0.0)
+        SobelX => {
+          let norm = if radius == 1 { 4.0 } else if radius == 2 {
+            48.0
+          } else {
+            640.0
+          }
+          (sobel_diff_weights(radius), sobel_smooth_weights(radius), norm)
+        }
+        SobelY => {
+          let norm = if radius == 1 { 4.0 } else if radius == 2 {
+            48.0
+          } else {
+            640.0
+          }
+          (sobel_smooth_weights(radius), sobel_diff_weights(radius), norm)
+        }
+        Sharpen => (box_1d_weights(radius), box_1d_weights(radius), 0.0)
+      }
+      for y in 0..<h {
+        for x in 0..<w {
+          let mut sr = 0.0
+          let mut sg = 0.0
+          let mut sb = 0.0
+          let mut sa = 0.0
+          let mut d = -radius
+          while d <= radius {
+            let wt = hw[d + radius]
+            if wt != 0.0 {
+              let sx = resolve_coord_with(x + d, w, border)
+              let (pr, pg, pb, pa) = read_unit_raw(fmt_tag, data, y * w + sx)
+              sr += pr * wt
+              sg += pg * wt
+              sb += pb * wt
+              sa += pa * wt
+            }
+            d += 1
+          }
+          let idx = y * w + x
+          tmp_r[idx] = sr
+          tmp_g[idx] = sg
+          tmp_b[idx] = sb
+          tmp_a[idx] = sa
+        }
+      }
+      for y in 0..<h {
+        for x in 0..<w {
+          let mut sr = 0.0
+          let mut sg = 0.0
+          let mut sb = 0.0
+          let mut sa = 0.0
+          let mut d = -radius
+          while d <= radius {
+            let wt = vw[d + radius]
+            if wt != 0.0 {
+              let sy = resolve_coord_with(y + d, h, border)
+              let idx = sy * w + x
+              sr += tmp_r[idx] * wt
+              sg += tmp_g[idx] * wt
+              sb += tmp_b[idx] * wt
+              sa += tmp_a[idx] * wt
+            }
+            d += 1
+          }
+          let idx = y * w + x
+          let (_, _, _, orig_a) = read_unit_raw(fmt_tag, data, idx)
+          if abs_scale > 0.0 {
+            write_unit_raw(
+              fmt_tag,
+              out,
+              idx,
+              clamp_unit_f64(sr.abs() / abs_scale),
+              clamp_unit_f64(sg.abs() / abs_scale),
+              clamp_unit_f64(sb.abs() / abs_scale),
+              orig_a,
+            )
+          } else {
+            write_unit_raw(fmt_tag, out, idx, sr, sg, sb, sa)
+          }
+        }
+      }
+    }
+  }
+  TypedImage::from_raw(w, h, Bytes::from_array(out))
+}
+
+///|
+#doc(hidden)
+pub fn resample_filter_radius(filter : ResampleFilter) -> Double {
+  match filter {
+    Nearest => 0.5
+    Bilinear => 1.0
+    Area => 0.5
+    CatmullRom => 2.0
+    Lanczos3 => 3.0
+  }
+}
+
+///|
+#doc(hidden)
+pub fn resample_tap_weight(
+  filter : ResampleFilter,
+  sample_coord : Double,
+  center : Double,
+  scale : Double,
+) -> Double {
+  let effective_scale = if scale > 1.0 { scale } else { 1.0 }
+  match filter {
+    Area => {
+      let half_w = 0.5 * effective_scale
+      let lo = center - half_w
+      let hi = center + half_w
+      let s_lo = sample_coord - 0.5
+      let s_hi = sample_coord + 0.5
+      let overlap_lo = if lo > s_lo { lo } else { s_lo }
+      let overlap_hi = if hi < s_hi { hi } else { s_hi }
+      if overlap_hi > overlap_lo { overlap_hi - overlap_lo } else { 0.0 }
+    }
+    Bilinear => {
+      let ax = ((sample_coord - center) / effective_scale).abs()
+      if ax < 1.0 { 1.0 - ax } else { 0.0 }
+    }
+    CatmullRom => {
+      let ax = ((sample_coord - center) / effective_scale).abs()
+      if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+      } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+      } else {
+        0.0
+      }
+    }
+    Lanczos3 => {
+      let ax = ((sample_coord - center) / effective_scale).abs()
+      if ax < 1.0e-8 {
+        1.0
+      } else if ax < 3.0 {
+        let pi_x = 3.141592653589793 * ax
+        (@math.sin(pi_x) / pi_x) * (@math.sin(pi_x / 3.0) / (pi_x / 3.0))
+      } else {
+        0.0
+      }
+    }
+    Nearest => {
+      let ax = (sample_coord - center).abs()
+      if ax <= 0.5 { 1.0 } else { 0.0 }
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Fmt] resample_raw(
+  fmt_tag : Int32,
+  bpp : Int32,
+  src_w : Int32,
+  src_h : Int32,
+  data : Bytes,
+  dst_w : Int32,
+  dst_h : Int32,
+  filter : ResampleFilter,
+  border : BorderMode,
+) -> TypedImage[Fmt] {
+  let out_bytes64 = dst_w.to_int64() * dst_h.to_int64() * bpp.to_int64()
+  let tmp_pixels64 = dst_w.to_int64() * src_h.to_int64()
+  if dst_w <= 0 ||
+    dst_h <= 0 ||
+    out_bytes64 <= 0L ||
+    out_bytes64 > 0x7FFF_FFFFL ||
+    tmp_pixels64 <= 0L ||
+    tmp_pixels64 > 0x7FFF_FFFFL {
+    return TypedImage::from_raw(src_w, src_h, data)
+  }
+  let out = FixedArray::make(out_bytes64.to_int(), b'\x00')
+  match filter {
+    Nearest => {
+      for y in 0..<dst_h {
+        let sy = resolve_coord_with(y * src_h / dst_h, src_h, border)
+        for x in 0..<dst_w {
+          let sx = resolve_coord_with(x * src_w / dst_w, src_w, border)
+          let src_off = (sy * src_w + sx) * bpp
+          let dst_off = (y * dst_w + x) * bpp
+          for k in 0..<bpp {
+            out[dst_off + k] = data[src_off + k]
+          }
+        }
+      }
+      TypedImage::from_raw(dst_w, dst_h, Bytes::from_array(out))
+    }
+    _ => {
+      let tmp_len = tmp_pixels64.to_int()
+      let tmp_r = FixedArray::make(tmp_len, 0.0)
+      let tmp_g = FixedArray::make(tmp_len, 0.0)
+      let tmp_b = FixedArray::make(tmp_len, 0.0)
+      let tmp_a = FixedArray::make(tmp_len, 0.0)
+      let scale_x = src_w.to_double() / dst_w.to_double()
+      let eff_x = if scale_x > 1.0 { scale_x } else { 1.0 }
+      let support_x = resample_filter_radius(filter) * eff_x + 0.5
+      for dx in 0..<dst_w {
+        let center_x = (dx.to_double() + 0.5) * scale_x - 0.5
+        let left = (center_x - support_x).floor().to_int()
+        let right = (center_x + support_x).ceil().to_int()
+        for sy in 0..<src_h {
+          let mut sr = 0.0
+          let mut sg = 0.0
+          let mut sb = 0.0
+          let mut sa = 0.0
+          let mut wsum = 0.0
+          let mut sx = left
+          while sx <= right {
+            let wt = resample_tap_weight(
+              filter,
+              sx.to_double(),
+              center_x,
+              scale_x,
+            )
+            if wt != 0.0 {
+              let rx = resolve_coord_with(sx, src_w, border)
+              let (pr, pg, pb, pa) = read_unit_raw(
+                fmt_tag,
+                data,
+                sy * src_w + rx,
+              )
+              sr += pr * wt
+              sg += pg * wt
+              sb += pb * wt
+              sa += pa * wt
+              wsum += wt
+            }
+            sx += 1
+          }
+          let tidx = sy * dst_w + dx
+          if wsum.abs() > 1.0e-12 {
+            let inv = 1.0 / wsum
+            tmp_r[tidx] = sr * inv
+            tmp_g[tidx] = sg * inv
+            tmp_b[tidx] = sb * inv
+            tmp_a[tidx] = sa * inv
+          } else {
+            let rx = resolve_coord_with(
+              center_x.round().to_int(),
+              src_w,
+              border,
+            )
+            let (pr, pg, pb, pa) = read_unit_raw(fmt_tag, data, sy * src_w + rx)
+            tmp_r[tidx] = pr
+            tmp_g[tidx] = pg
+            tmp_b[tidx] = pb
+            tmp_a[tidx] = pa
+          }
+        }
+      }
+      let scale_y = src_h.to_double() / dst_h.to_double()
+      let eff_y = if scale_y > 1.0 { scale_y } else { 1.0 }
+      let support_y = resample_filter_radius(filter) * eff_y + 0.5
+      for dy in 0..<dst_h {
+        let center_y = (dy.to_double() + 0.5) * scale_y - 0.5
+        let top = (center_y - support_y).floor().to_int()
+        let bottom = (center_y + support_y).ceil().to_int()
+        for dx in 0..<dst_w {
+          let mut sr = 0.0
+          let mut sg = 0.0
+          let mut sb = 0.0
+          let mut sa = 0.0
+          let mut wsum = 0.0
+          let mut sy = top
+          while sy <= bottom {
+            let wt = resample_tap_weight(
+              filter,
+              sy.to_double(),
+              center_y,
+              scale_y,
+            )
+            if wt != 0.0 {
+              let ry = resolve_coord_with(sy, src_h, border)
+              let tidx = ry * dst_w + dx
+              sr += tmp_r[tidx] * wt
+              sg += tmp_g[tidx] * wt
+              sb += tmp_b[tidx] * wt
+              sa += tmp_a[tidx] * wt
+              wsum += wt
+            }
+            sy += 1
+          }
+          let oidx = dy * dst_w + dx
+          if wsum.abs() > 1.0e-12 {
+            let inv = 1.0 / wsum
+            write_unit_raw(
+              fmt_tag,
+              out,
+              oidx,
+              sr * inv,
+              sg * inv,
+              sb * inv,
+              sa * inv,
+            )
+          } else {
+            let ry = resolve_coord_with(
+              center_y.round().to_int(),
+              src_h,
+              border,
+            )
+            let tidx = ry * dst_w + dx
+            write_unit_raw(
+              fmt_tag,
+              out,
+              oidx,
+              tmp_r[tidx],
+              tmp_g[tidx],
+              tmp_b[tidx],
+              tmp_a[tidx],
+            )
+          }
+        }
+      }
+      TypedImage::from_raw(dst_w, dst_h, Bytes::from_array(out))
+    }
+  }
+}
+
+///|
+/// Thin-shell compile-time format tag resolution for monomorphized leaf kernels.
+#graft.monomorph
+fn[Fmt] format_tag_of() -> Int32 {
+  #inline match Fmt {
+    Rgba8 => 0
+    Rgb8 => 1
+    Gray8 => 2
+    RgbaF32 => 3
+    PremulRgba8 => 4
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::format_tag_of: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Constructs a validated `TypedImage[Fmt]`, raising `@core.ImageError` on
+/// invalid dimensions or insufficient buffer length.
+#graft.monomorph
+pub fn[Fmt] new_typed(
+  width : Int32,
+  height : Int32,
+  data : Bytes,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  new_typed_raw(width, height, bytes_per_pixel_of[Fmt](), data)
+}
+
+///|
+/// Constructs a `TypedImage[Fmt]` validated against the ambient
+/// `using (budget : DecodeBudget)` limits.
+#graft.monomorph
+pub fn[Fmt] new_typed_checked(
+  width : Int32,
+  height : Int32,
+  data : Bytes,
+) using (budget : DecodeBudget) -> TypedImage[Fmt] raise @core.ImageError {
+  new_typed_checked_raw(width, height, bytes_per_pixel_of[Fmt](), data, budget)
+}
+
+///|
+/// Reads a pixel at validated in-bounds `(x, y)` directly as `RowOf[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] get_pixel(
+  img : TypedImage[Fmt],
+  x : Int32,
+  y : Int32,
+) -> RowOf[Fmt] {
+  let cx = if x < 0 { 0 } else if x >= img.width { img.width - 1 } else { x }
+  let cy = if y < 0 { 0 } else if y >= img.height { img.height - 1 } else { y }
+  let idx = cy * img.width + cx
+  #inline match Fmt {
+    Rgba8 => {
+      let o = idx * 4
+      #(
+        r = img.data[o],
+        g = img.data[o + 1],
+        b = img.data[o + 2],
+        a = img.data[o + 3],
+      )
+    }
+    Rgb8 => {
+      let o = idx * 3
+      #(r = img.data[o], g = img.data[o + 1], b = img.data[o + 2])
+    }
+    Gray8 => #(l = img.data[idx])
+    RgbaF32 => {
+      let o = idx * 16
+      #(
+        r = read_f32_le(img.data, o),
+        g = read_f32_le(img.data, o + 4),
+        b = read_f32_le(img.data, o + 8),
+        a = read_f32_le(img.data, o + 12),
+      )
+    }
+    PremulRgba8 => {
+      let o = idx * 4
+      #(
+        r = img.data[o],
+        g = img.data[o + 1],
+        b = img.data[o + 2],
+        a = img.data[o + 3],
+      )
+    }
+    _ =>
+      @graft.compile_error!("image/pixel::get_pixel: unsupported pixel format")
+  }
+}
+
+///|
+/// Samples a pixel at arbitrary `(x, y)` using the ambient `using (border : BorderMode)`.
+#graft.monomorph
+pub fn[Fmt] sample_at(img : TypedImage[Fmt], x : Int32, y : Int32) using (
+  border : BorderMode,
+) -> RowOf[Fmt] {
+  let sx = resolve_coord_with(x, img.width, border)
+  let sy = resolve_coord_with(y, img.height, border)
+  get_pixel[Fmt](img, sx, sy)
+}
+
+///|
+#graft.monomorph
+fn[Fmt] write_pixel_at(
+  out : FixedArray[Byte],
+  idx : Int32,
+  px : RowOf[Fmt],
+) -> Unit {
+  #inline match Fmt {
+    Rgba8 => {
+      let (r, r1) = @tuple.split_head(px)
+      let (g, r2) = @tuple.split_head(r1)
+      let (b, r3) = @tuple.split_head(r2)
+      let (a, _) = @tuple.split_head(r3)
+      let o = idx * 4
+      out[o] = r
+      out[o + 1] = g
+      out[o + 2] = b
+      out[o + 3] = a
+    }
+    Rgb8 => {
+      let (r, r1) = @tuple.split_head(px)
+      let (g, r2) = @tuple.split_head(r1)
+      let (b, _) = @tuple.split_head(r2)
+      let o = idx * 3
+      out[o] = r
+      out[o + 1] = g
+      out[o + 2] = b
+    }
+    Gray8 => {
+      let (l, _) = @tuple.split_head(px)
+      out[idx] = l
+    }
+    RgbaF32 => {
+      let (r, r1) = @tuple.split_head(px)
+      let (g, r2) = @tuple.split_head(r1)
+      let (b, r3) = @tuple.split_head(r2)
+      let (a, _) = @tuple.split_head(r3)
+      let o = idx * 16
+      write_f32_le(out, o, r)
+      write_f32_le(out, o + 4, g)
+      write_f32_le(out, o + 8, b)
+      write_f32_le(out, o + 12, a)
+    }
+    PremulRgba8 => {
+      let (r, r1) = @tuple.split_head(px)
+      let (g, r2) = @tuple.split_head(r1)
+      let (b, r3) = @tuple.split_head(r2)
+      let (a, _) = @tuple.split_head(r3)
+      let o = idx * 4
+      out[o] = r
+      out[o + 1] = g
+      out[o + 2] = b
+      out[o + 3] = a
+    }
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::write_pixel_at: unsupported pixel format",
+      )
+  }
+}
+
+///|
+/// Creates a uniform `TypedImage[Fmt]` filled with `fill : RowOf[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] filled(
+  width : Int32,
+  height : Int32,
+  fill : RowOf[Fmt],
+) -> TypedImage[Fmt] raise @core.ImageError {
+  let bpp = bytes_per_pixel_of[Fmt]()
+  let byte_len = checked_alloc_bytes(width, height, bpp)
+  let total = width * height
+  let out = FixedArray::make(byte_len, b'\x00')
+  for i in 0..<total {
+    write_pixel_at[Fmt](out, i, fill)
+  }
+  new_typed_raw(width, height, bpp, Bytes::from_array(out))
+}
+
+///|
+/// Builds a `TypedImage[Fmt]` from a flat row-major array of `RowOf[Fmt]` pixels.
+#graft.monomorph
+pub fn[Fmt] from_pixels(
+  width : Int32,
+  height : Int32,
+  pixels : Array[RowOf[Fmt]],
+) -> TypedImage[Fmt] raise @core.ImageError {
+  let bpp = bytes_per_pixel_of[Fmt]()
+  let (byte_len, total) = check_pixels_len(width, height, bpp, pixels.length())
+  let out = FixedArray::make(byte_len, b'\x00')
+  for i in 0..<total {
+    write_pixel_at[Fmt](out, i, pixels[i])
+  }
+  new_typed_raw(width, height, bpp, Bytes::from_array(out))
+}
+
+///|
+/// Bridges an untyped `@core.Image` into a statically typed `TypedImage[Fmt]`.
+#graft.monomorph
+pub fn[Fmt] from_core(
+  img : @core.Image,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  from_core_raw(format_tag_of[Fmt](), img)
+}
+
+///|
+/// Bridges a statically typed `TypedImage[Fmt]` back to `@core.Image`.
+#graft.monomorph
+pub fn[Fmt] to_core(img : TypedImage[Fmt]) -> @core.Image {
+  to_core_raw(format_tag_of[Fmt](), img.width, img.height, img.data)
+}
+
+///|
+/// Thin-shell monomorphized conversion `TypedImage[Src] -> TypedImage[Dst]`.
+/// Identity conversions return zero-copy immediately.
+#graft.monomorph
+pub fn[Src, Dst] convert(
+  img : TypedImage[Src],
+) -> TypedImage[Dst] raise @core.ImageError {
+  #inline match (Src, Dst) {
+    (Rgba8, Rgba8) => img
+    (Rgb8, Rgb8) => img
+    (Gray8, Gray8) => img
+    (RgbaF32, RgbaF32) => img
+    (PremulRgba8, PremulRgba8) => img
+    (_, _) =>
+      convert_raw(
+        format_tag_of[Src](),
+        format_tag_of[Dst](),
+        bytes_per_pixel_of[Dst](),
+        img.width,
+        img.height,
+        img.data,
+      )
+  }
+}
+
+///|
+/// Zero-boxing pixel-wise map transforming each `RowOf[Src]` `NamedTuple` into
+/// `RowOf[Dst]`.
+#graft.monomorph
+pub fn[Src, Dst] map_pixels(
+  img : TypedImage[Src],
+  f : (RowOf[Src]) -> RowOf[Dst],
+) -> TypedImage[Dst] raise @core.ImageError {
+  let w = img.width
+  let h = img.height
+  let dst_bpp = bytes_per_pixel_of[Dst]()
+  let byte_len = checked_alloc_bytes(w, h, dst_bpp)
+  let out = FixedArray::make(byte_len, b'\x00')
+  for y in 0..<h {
+    for x in 0..<w {
+      let src_px = get_pixel[Src](img, x, y)
+      write_pixel_at[Dst](out, y * w + x, f(src_px))
+    }
+  }
+  new_typed_raw(w, h, dst_bpp, Bytes::from_array(out))
+}
+
+///|
+/// Type-safe pixel compositing over two same-format `TypedImage[Fmt]` buffers
+/// using W3C Porter-Duff alpha compositing combined with `mode` and `opacity`.
+#graft.monomorph
+pub fn[Fmt] blend_with(
+  dst : TypedImage[Fmt],
+  src : TypedImage[Fmt],
+  mode : BlendMode,
+  opacity~ : Double = 1.0,
+) -> TypedImage[Fmt] raise @core.ImageError {
+  blend_with_raw(
+    format_tag_of[Fmt](),
+    bytes_per_pixel_of[Fmt](),
+    dst.width,
+    dst.height,
+    dst.data,
+    src.width,
+    src.height,
+    src.data,
+    mode,
+    opacity,
+  )
+}
+
+///|
+/// Separable / 2D statically radius-verified convolution `convolve[Fmt, const R]`
+/// using the ambient `using (border : BorderMode)` capability.
+#graft.monomorph
+pub fn[Fmt, const R : Int] convolve(
+  img : TypedImage[Fmt],
+  kind : KernelKind,
+) using (border : BorderMode) -> TypedImage[Fmt] {
+  let radius : Int32 = #inline match R {
+    1 => 1
+    2 => 2
+    3 => 3
+    _ =>
+      @graft.compile_error!(
+        "image/pixel::convolve: const radius R must be 1 (3x3), 2 (5x5), or 3 (7x7)",
+      )
+  }
+  convolve_raw(
+    format_tag_of[Fmt](),
+    bytes_per_pixel_of[Fmt](),
+    img.width,
+    img.height,
+    img.data,
+    radius,
+    kind,
+    border,
+  )
+}
+
+///|
+/// Resamples `TypedImage[Fmt]` to `(dst_w, dst_h)` using full-precision
+/// separable 2-pass filtering (preserving unclamped HDR values for `RgbaF32`)
+/// and honoring the ambient `using (filter : ResampleFilter, border : BorderMode)`.
+#graft.monomorph
+pub fn[Fmt] resample(
+  img : TypedImage[Fmt],
+  dst_w : Int32,
+  dst_h : Int32,
+) using (filter : ResampleFilter, border : BorderMode) -> TypedImage[Fmt] {
+  resample_raw(
+    format_tag_of[Fmt](),
+    bytes_per_pixel_of[Fmt](),
+    img.width,
+    img.height,
+    img.data,
+    dst_w,
+    dst_h,
+    filter,
+    border,
+  )
+}

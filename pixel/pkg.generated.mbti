@@ -1,0 +1,161 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/pixel"
+
+import {
+  "graft-contrib/image/core",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const GRAY8_CHANNELS : Int32 = 1
+
+pub const PREMUL_RGBA8_CHANNELS : Int32 = 4
+
+pub const RGB8_CHANNELS : Int32 = 3
+
+pub const RGBA8_CHANNELS : Int32 = 4
+
+pub const RGBAF32_CHANNELS : Int32 = 4
+
+pub fn channel_from_linear(Double, ColorSpace) -> Double
+
+pub fn channel_to_linear(Double, ColorSpace) -> Double
+
+pub fn check_budget(Int32, Int32, Int32, DecodeBudget) -> Int32 raise @core.ImageError
+
+pub fn resolve_coord(Int32, Int32, BorderMode) -> Int32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum BlendMode {
+  Normal
+  Multiply
+  Screen
+  Overlay
+  Additive
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BorderMode {
+  Clamp
+  Wrap
+  Mirror
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ColorSpace {
+  Srgb
+  Linear
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DecodeBudget {
+  max_width : Int32
+  max_height : Int32
+  max_pixels : Int64
+  max_bytes : Int64
+}
+pub fn DecodeBudget::limited(Int32, Int32, Int64) -> Self
+pub fn DecodeBudget::standard() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Gray8 {
+}
+pub fn Gray8::bytes_per_pixel(Self) -> Int32
+pub fn Gray8::channels(Self) -> Int32
+pub fn Gray8::has_alpha(Self) -> Bool
+pub fn Gray8::is_premultiplied(Self) -> Bool
+pub fn Gray8::zero_row(Self) -> Byte
+pub fn Gray8::zero_sample(Self) -> Byte
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ImageMeta {
+  width : Int32
+  height : Int32
+  channels : Int32
+  bytes_per_pixel : Int32
+  has_alpha : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum KernelKind {
+  Box
+  Gaussian
+  SobelX
+  SobelY
+  Sharpen
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PremulRgba8 {
+}
+pub fn PremulRgba8::bytes_per_pixel(Self) -> Int32
+pub fn PremulRgba8::channels(Self) -> Int32
+pub fn PremulRgba8::has_alpha(Self) -> Bool
+pub fn PremulRgba8::is_premultiplied(Self) -> Bool
+pub fn PremulRgba8::zero_row(Self) -> (Byte, Byte, Byte, Byte)
+pub fn PremulRgba8::zero_sample(Self) -> Byte
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ResampleFilter {
+  Nearest
+  Bilinear
+  Area
+  CatmullRom
+  Lanczos3
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Rgb8 {
+}
+pub fn Rgb8::bytes_per_pixel(Self) -> Int32
+pub fn Rgb8::channels(Self) -> Int32
+pub fn Rgb8::has_alpha(Self) -> Bool
+pub fn Rgb8::is_premultiplied(Self) -> Bool
+pub fn Rgb8::zero_row(Self) -> (Byte, Byte, Byte)
+pub fn Rgb8::zero_sample(Self) -> Byte
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Rgba8 {
+}
+pub fn Rgba8::bytes_per_pixel(Self) -> Int32
+pub fn Rgba8::channels(Self) -> Int32
+pub fn Rgba8::has_alpha(Self) -> Bool
+pub fn Rgba8::is_premultiplied(Self) -> Bool
+pub fn Rgba8::zero_row(Self) -> (Byte, Byte, Byte, Byte)
+pub fn Rgba8::zero_sample(Self) -> Byte
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RgbaF32 {
+}
+pub fn RgbaF32::bytes_per_pixel(Self) -> Int32
+pub fn RgbaF32::channels(Self) -> Int32
+pub fn RgbaF32::has_alpha(Self) -> Bool
+pub fn RgbaF32::is_premultiplied(Self) -> Bool
+pub fn RgbaF32::zero_row(Self) -> (Float, Float, Float, Float)
+pub fn RgbaF32::zero_sample(Self) -> Float
+
+#derive(Eq, @debug.Debug)
+pub struct TypedImage[Fmt] {
+  width : Int32
+  height : Int32
+  data : Bytes
+  // private fields
+}
+pub fn[Fmt] TypedImage::data(Self[Fmt]) -> Bytes
+pub fn[Fmt] TypedImage::height(Self[Fmt]) -> Int32
+pub fn[Fmt] TypedImage::width(Self[Fmt]) -> Int32
+
+// Type aliases
+
+// Traits
+pub(open) trait ChannelSample {
+  fn to_unit_f64(Self) -> Double
+  fn from_unit_f64(Double) -> Self
+}
+pub impl ChannelSample for Byte
+pub impl ChannelSample for Int32
+pub impl ChannelSample for Float
+pub impl ChannelSample for Double

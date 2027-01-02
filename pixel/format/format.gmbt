@@ -1,0 +1,166 @@
+///|
+/// Associated-type `trait PixelFormat` binding `graft-contrib/image/pixel`'s
+/// format marker types (`Rgba8`, `Rgb8`, `Gray8`, `RgbaF32`, `PremulRgba8`) to
+/// their scalar `Sample` type and `NamedTuple` channel `Row` representation.
+
+///|
+/// Associated-type contract binding every pixel format marker to its scalar
+/// `Sample` type and channel `Row` representation.
+pub(open) trait PixelFormat {
+  type Sample
+  type Row
+  fn channels(self : Self) -> Int32
+  fn bytes_per_pixel(self : Self) -> Int32
+  fn has_alpha(self : Self) -> Bool
+  fn is_premultiplied(self : Self) -> Bool
+  fn zero_sample(self : Self) -> Self::Sample
+  fn zero_row(self : Self) -> Self::Row
+}
+
+///|
+pub impl PixelFormat for @pixel.Rgba8 {
+  type Sample = Byte
+  type Row = #(r : Byte, g : Byte, b : Byte, a : Byte)
+  fn channels(_self) {
+    4
+  }
+  fn bytes_per_pixel(_self) {
+    4
+  }
+  fn has_alpha(_self) {
+    true
+  }
+  fn is_premultiplied(_self) {
+    false
+  }
+  fn zero_sample(_self) {
+    b'\x00'
+  }
+  fn zero_row(_self) {
+    #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\x00')
+  }
+}
+
+///|
+pub impl PixelFormat for @pixel.Rgb8 {
+  type Sample = Byte
+  type Row = #(r : Byte, g : Byte, b : Byte)
+  fn channels(_self) {
+    3
+  }
+  fn bytes_per_pixel(_self) {
+    3
+  }
+  fn has_alpha(_self) {
+    false
+  }
+  fn is_premultiplied(_self) {
+    false
+  }
+  fn zero_sample(_self) {
+    b'\x00'
+  }
+  fn zero_row(_self) {
+    #(r = b'\x00', g = b'\x00', b = b'\x00')
+  }
+}
+
+///|
+pub impl PixelFormat for @pixel.Gray8 {
+  type Sample = Byte
+  type Row = #(l : Byte)
+  fn channels(_self) {
+    1
+  }
+  fn bytes_per_pixel(_self) {
+    1
+  }
+  fn has_alpha(_self) {
+    false
+  }
+  fn is_premultiplied(_self) {
+    false
+  }
+  fn zero_sample(_self) {
+    b'\x00'
+  }
+  fn zero_row(_self) {
+    #(l = b'\x00')
+  }
+}
+
+///|
+pub impl PixelFormat for @pixel.RgbaF32 {
+  type Sample = Float
+  type Row = #(r : Float, g : Float, b : Float, a : Float)
+  fn channels(_self) {
+    4
+  }
+  fn bytes_per_pixel(_self) {
+    16
+  }
+  fn has_alpha(_self) {
+    true
+  }
+  fn is_premultiplied(_self) {
+    false
+  }
+  fn zero_sample(_self) {
+    0.0F
+  }
+  fn zero_row(_self) {
+    #(r = 0.0F, g = 0.0F, b = 0.0F, a = 0.0F)
+  }
+}
+
+///|
+pub impl PixelFormat for @pixel.PremulRgba8 {
+  type Sample = Byte
+  type Row = #(r : Byte, g : Byte, b : Byte, a : Byte)
+  fn channels(_self) {
+    4
+  }
+  fn bytes_per_pixel(_self) {
+    4
+  }
+  fn has_alpha(_self) {
+    true
+  }
+  fn is_premultiplied(_self) {
+    true
+  }
+  fn zero_sample(_self) {
+    b'\x00'
+  }
+  fn zero_row(_self) {
+    #(r = b'\x00', g = b'\x00', b = b'\x00', a = b'\x00')
+  }
+}
+
+///|
+/// Generic helper querying a `PixelFormat`'s channel count (zero-boxing monomorphized).
+#graft.monomorph
+pub fn[F : PixelFormat] format_channels(_fmt : F) -> Int32 {
+  _fmt.channels()
+}
+
+///|
+/// Generic helper querying a `PixelFormat`'s byte stride per pixel (zero-boxing monomorphized).
+#graft.monomorph
+pub fn[F : PixelFormat] format_bpp(_fmt : F) -> Int32 {
+  _fmt.bytes_per_pixel()
+}
+
+///|
+/// Generic helper returning the zero `F::Sample` for any `PixelFormat` (zero-boxing monomorphized).
+#graft.monomorph
+pub fn[F : PixelFormat] format_zero_sample(_fmt : F) -> F::Sample {
+  _fmt.zero_sample()
+}
+
+///|
+/// Generic helper returning the zero `F::Row` for any `PixelFormat` (zero-boxing monomorphized).
+#graft.monomorph
+pub fn[F : PixelFormat] format_zero_row(_fmt : F) -> F::Row {
+  _fmt.zero_row()
+}

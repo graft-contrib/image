@@ -1,0 +1,19 @@
+///|
+test "format: associated-type PixelFormat trait queries across all 5 formats" {
+  let f_rgba : @pixel.Rgba8 = @pixel.Rgba8::{ }
+  let f_rgb : @pixel.Rgb8 = @pixel.Rgb8::{ }
+  let f_gray : @pixel.Gray8 = @pixel.Gray8::{ }
+  let f_f32 : @pixel.RgbaF32 = @pixel.RgbaF32::{ }
+  let f_premul : @pixel.PremulRgba8 = @pixel.PremulRgba8::{ }
+  assert_eq(format_channels(f_rgba), 4)
+  assert_eq(format_channels(f_rgb), 3)
+  assert_eq(format_channels(f_gray), 1)
+  assert_eq(format_bpp(f_f32), 16)
+  assert_eq(format_channels(f_premul), 4)
+  assert_eq(format_zero_sample(f_rgba), b'\x00')
+  assert_eq(format_zero_sample(f_f32), 0.0F)
+  let zr = format_zero_row(f_rgb)
+  assert_eq(zr.r, b'\x00')
+  assert_eq(zr.g, b'\x00')
+  assert_eq(zr.b, b'\x00')
+}

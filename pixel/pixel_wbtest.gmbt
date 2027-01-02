@@ -1,0 +1,145 @@
+///|
+test "pixel wbtest: ambient using/given BorderMode & ResampleFilter with convolve[Fmt, const R]" {
+  let pixels : Array[#(r : Byte, g : Byte, b : Byte, a : Byte)] = [
+    #(r = b'\xFF', g = b'\x00', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\xFF', b = b'\x00', a = b'\xFF'),
+    #(r = b'\x00', g = b'\x00', b = b'\xFF', a = b'\xFF'),
+    #(r = b'\xFF', g = b'\xFF', b = b'\xFF', a = b'\xFF'),
+  ]
+  let img = from_pixels[Rgba8](2, 2, pixels)
+
+  // Ambient `given` BorderMode: Clamp, Wrap, Mirror
+  {
+    given border : BorderMode = Clamp
+    assert_eq(resolve_coord(-2, 4), 0)
+    assert_eq(resolve_coord(7, 4), 3)
+    let p = sample_at[Rgba8](img, -1, 0)
+    assert_eq(p.r, b'\xFF')
+  }
+  {
+    given border : BorderMode = Wrap
+    assert_eq(resolve_coord(-1, 4), 3)
+    assert_eq(resolve_coord(5, 4), 1)
+    let p = sample_at[Rgba8](img, -1, 0)
+    assert_eq(p.g, b'\xFF')
+  }
+  {
+    given border : BorderMode = Mirror
+    assert_eq(resolve_coord(-1, 4), 1)
+    assert_eq(resolve_coord(4, 4), 2)
+    let p = sample_at[Rgba8](img, -1, 0)
+    assert_eq(p.g, b'\xFF')
+  }
+
+  // Ambient `given` ResampleFilter + BorderMode (Clamp vs Wrap differ at edges)
+  {
+    given filter : ResampleFilter = Bilinear
+    given border : BorderMode = Clamp
+    let bigger = resample[Rgba8](img, 4, 4)
+    assert_eq(bigger.width(), 4)
+    assert_eq(bigger.height(), 4)
+    assert_eq(get_pixel[Rgba8](bigger, 0, 0).r, b'\xFF')
+    assert_eq(get_pixel[Rgba8](bigger, 0, 0).g, b'\x00')
+  }
+  {
+    given filter : ResampleFilter = Bilinear
+    given border : BorderMode = Wrap
+    let wrapped = resample[Rgba8](img, 4, 4)
+    assert_true(get_pixel[Rgba8](wrapped, 0, 0).g.to_int() > 20)
+  }
+
+  // NaN clamp guards
+  assert_eq(clamp_unit_f64(0.0 / 0.0), 0.0)
+  assert_eq(clamp_u8(0.0 / 0.0), b'\x00')
+
+  // Statically radius-verified convolve[Fmt, const R] with ambient BorderMode
+  let buf = FixedArray::make(5 * 5 * 4, b'\xFF')
+  for y in 0..<5 {
+    for x in 0..<5 {
+      let o = (y * 5 + x) * 4
+      let v = if x >= 2 { b'\xDC' } else { b'\x14' }
+      buf[o] = v
+      buf[o + 1] = v
+      buf[o + 2] = v
+      buf[o + 3] = b'\xFF'
+    }
+  }
+  let step_img = new_typed[Rgba8](5, 5, Bytes::from_array(buf))
+  given border : BorderMode = Clamp
+
+  let blurred3 = convolve[Rgba8, 1](step_img, Gaussian)
+  let mid_blur = get_pixel[Rgba8](blurred3, 2, 2).r.to_int()
+  assert_true(mid_blur > 80 && mid_blur < 210)
+
+  let box5 = convolve[Rgba8, 2](step_img, Box)
+  assert_eq(box5.width(), 5)
+
+  let edge_x = convolve[Rgba8, 1](step_img, SobelX)
+  let edge_val = get_pixel[Rgba8](edge_x, 2, 2).r.to_int()
+  let flat_val = get_pixel[Rgba8](edge_x, 0, 2).r.to_int()
+  assert_true(edge_val > flat_val + 50)
+
+  let edge_y = convolve[Rgba8, 1](step_img, SobelY)
+  assert_eq(get_pixel[Rgba8](edge_y, 2, 2).r, b'\x00')
+
+  let sharp = convolve[Rgba8, 1](step_img, Sharpen)
+  assert_eq(sharp.width(), 5)
+
+  // Also test RgbaF32 HDR convolution with radius 1
+  let hdr = convert[Rgba8, RgbaF32](step_img)
+  let hdr_blur = convolve[RgbaF32, 1](hdr, Gaussian)
+  let back = convert[RgbaF32, Rgba8](hdr_blur)
+  assert_true((get_pixel[Rgba8](back, 2, 2).r.to_int() - mid_blur).abs() <= 1)
+
+  // Ambient `given` DecodeBudget & ColorSpace injection
+  {
+    given budget : DecodeBudget = DecodeBudget::limited(8, 8, 256L)
+    let ok = new_typed_checked[Rgba8](4, 3, Bytes::make(48, b'\xAA'))
+    assert_eq(ok.width(), 4)
+  }
+  {
+    given space : ColorSpace = Srgb
+    let lin = channel_to_linear(0.5)
+    assert_true(lin > 0.20 && lin < 0.23)
+    assert_true((channel_from_linear(lin) - 0.5).abs() < 0.001)
+  }
+  {
+    given space : ColorSpace = Linear
+    assert_true((channel_to_linear(0.5) - 0.5).abs() < 0.0001)
+  }
+
+  // ImageMeta FromStruct + @tuple.Pick whitebox check
+  let meta = meta_of[Rgba8](step_img)
+  let picked = pick_struct_fields[ImageMeta, ("width", "height", "has_alpha")](
+    meta,
+  )
+  assert_eq(picked.width, 5)
+  assert_eq(picked.height, 5)
+  assert_true(picked.has_alpha)
+
+  // Checked Int64 overflow guards in convert_raw and from_core_raw
+  let conv_ov = try {
+    let _ : TypedImage[RgbaF32] = convert_raw(2, 3, 16, 16384, 16384, b"")
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(conv_ov)
+
+  let core_ov = try {
+    let forged_core : @core.Image = {
+      width: 16384,
+      height: 16384,
+      format: Luma8,
+      data: b"",
+    }
+    let _ : TypedImage[RgbaF32] = from_core_raw(3, forged_core)
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) | @core.ImageError::CorruptData(_) =>
+      true
+    _ => false
+  }
+  assert_true(core_ov)
+}

@@ -1,0 +1,7 @@
+import {
+  "graft-contrib/image/core",
+  "graft-contrib/compress/checksum",
+  "graft-contrib/compress/zlib",
+}
+
+pkgtype(kind: "library")

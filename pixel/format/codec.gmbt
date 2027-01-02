@@ -1,0 +1,362 @@
+///|
+/// Associated-type `trait ImageCodec { type Header; type Options; ... }` and
+/// Match Types `CodecHeader[C]` / `CodecOptions[C]` for compile-time typed
+/// codec dispatch over PNG, QOI, and PPM P6.
+
+///|
+/// Marker type for the RFC 2083 PNG codec.
+#derive(Eq, Debug)
+pub(all) struct PngCodec {}
+
+///|
+/// Marker type for the QOI v1 lossless codec.
+#derive(Eq, Debug)
+pub(all) struct QoiCodec {}
+
+///|
+/// Marker type for the binary PPM P6 codec.
+#derive(Eq, Debug)
+pub(all) struct PpmCodec {}
+
+///|
+/// Parsed PNG header summary.
+#derive(Eq, Debug)
+pub(all) struct PngHeader {
+  width : Int32
+  height : Int32
+}
+
+///|
+/// Encoding/decoding options for `PngCodec`.
+#derive(Eq, Debug)
+pub(all) struct PngOptions {
+  compress : Bool
+  worker_local : Bool
+}
+
+///|
+/// Parsed QOI header summary.
+#derive(Eq, Debug)
+pub(all) struct QoiHeader {
+  width : Int32
+  height : Int32
+  channels : Int32
+}
+
+///|
+/// Options for `QoiCodec`.
+#derive(Eq, Debug)
+pub(all) struct QoiOptions {
+  preserve_alpha : Bool
+}
+
+///|
+/// Parsed PPM P6 header summary.
+#derive(Eq, Debug)
+pub(all) struct PpmHeader {
+  width : Int32
+  height : Int32
+  maxval : Int32
+}
+
+///|
+/// Options for `PpmCodec`.
+#derive(Eq, Debug)
+pub(all) struct PpmOptions {
+  maxval : Int32
+}
+
+///|
+/// Associated-type contract binding each codec marker to its typed `Header`
+/// and `Options` representations.
+pub(open) trait ImageCodec {
+  type Header
+  type Options
+  fn format_tag(self : Self) -> @core.ImageFormat
+  fn inspect_header(
+    self : Self,
+    data : Bytes,
+  ) -> Self::Header raise @core.ImageError
+  fn encode_with(
+    self : Self,
+    img : @core.Image,
+    opts : Self::Options,
+  ) -> Bytes raise @core.ImageError
+  fn decode_with(
+    self : Self,
+    data : Bytes,
+    opts : Self::Options,
+  ) -> @core.Image raise @core.ImageError
+}
+
+///|
+/// Compile-time Match Type projecting the typed `Header` of codec marker `C`.
+pub type CodecHeader[C] = match C {
+  PngCodec => PngHeader
+  QoiCodec => QoiHeader
+  PpmCodec => PpmHeader
+  Other => CompileError["image/pixel/format: unsupported ImageCodec for CodecHeader: ", Other]
+}
+
+///|
+/// Compile-time Match Type projecting the typed `Options` of codec marker `C`.
+pub type CodecOptions[C] = match C {
+  PngCodec => PngOptions
+  QoiCodec => QoiOptions
+  PpmCodec => PpmOptions
+  Other => CompileError["image/pixel/format: unsupported ImageCodec for CodecOptions: ", Other]
+}
+
+///|
+pub fn PngCodec::format_tag(_self : PngCodec) -> @core.ImageFormat {
+  @core.ImageFormat::Png
+}
+
+///|
+pub fn PngCodec::inspect_header(
+  _self : PngCodec,
+  data : Bytes,
+) -> PngHeader raise @core.ImageError {
+  match @png.read_dimensions(data) {
+    Some((width, height)) => { width, height, }
+    None => raise @core.ImageError::invalid_header("invalid PNG header")
+  }
+}
+
+///|
+pub fn PngCodec::encode_with(
+  _self : PngCodec,
+  img : @core.Image,
+  opts : PngOptions,
+) -> Bytes raise @core.ImageError {
+  guard img.width > 0 && img.height > 0 else {
+    raise @core.ImageError::invalid_dimensions(
+      "PNG encode requires positive dimensions",
+    )
+  }
+  @png.encode(img, compress=opts.compress)
+}
+
+///|
+pub fn PngCodec::decode_with(
+  _self : PngCodec,
+  data : Bytes,
+  opts : PngOptions,
+) -> @core.Image raise @core.ImageError {
+  if opts.worker_local { @png.decode_local(data) } else { @png.decode(data) }
+}
+
+///|
+pub impl ImageCodec for PngCodec {
+  type Header = PngHeader
+  type Options = PngOptions
+  fn format_tag(self) {
+    self.format_tag()
+  }
+  fn inspect_header(self, data) {
+    self.inspect_header(data)
+  }
+  fn encode_with(self, img, opts) {
+    self.encode_with(img, opts)
+  }
+  fn decode_with(self, data, opts) {
+    self.decode_with(data, opts)
+  }
+}
+
+///|
+pub fn QoiCodec::format_tag(_self : QoiCodec) -> @core.ImageFormat {
+  @core.ImageFormat::Qoi
+}
+
+///|
+pub fn QoiCodec::inspect_header(
+  _self : QoiCodec,
+  data : Bytes,
+) -> QoiHeader raise @core.ImageError {
+  match @qoi.read_dimensions(data) {
+    Some((width, height)) => {
+      let channels : Int32 = if data.length() >= 13 {
+        data[12].to_int()
+      } else {
+        4
+      }
+      { width, height, channels, }
+    }
+    None => raise @core.ImageError::invalid_header("invalid QOI header")
+  }
+}
+
+///|
+pub fn QoiCodec::encode_with(
+  _self : QoiCodec,
+  img : @core.Image,
+  opts : QoiOptions,
+) -> Bytes raise @core.ImageError {
+  guard img.width > 0 && img.height > 0 else {
+    raise @core.ImageError::invalid_dimensions(
+      "QOI encode requires positive dimensions",
+    )
+  }
+  let target = if opts.preserve_alpha { img } else { img.to_rgb8() }
+  @qoi.encode(target)
+}
+
+///|
+pub fn QoiCodec::decode_with(
+  _self : QoiCodec,
+  data : Bytes,
+  _opts : QoiOptions,
+) -> @core.Image raise @core.ImageError {
+  @qoi.decode(data)
+}
+
+///|
+pub impl ImageCodec for QoiCodec {
+  type Header = QoiHeader
+  type Options = QoiOptions
+  fn format_tag(self) {
+    self.format_tag()
+  }
+  fn inspect_header(self, data) {
+    self.inspect_header(data)
+  }
+  fn encode_with(self, img, opts) {
+    self.encode_with(img, opts)
+  }
+  fn decode_with(self, data, opts) {
+    self.decode_with(data, opts)
+  }
+}
+
+///|
+pub fn PpmCodec::format_tag(_self : PpmCodec) -> @core.ImageFormat {
+  @core.ImageFormat::Ppm
+}
+
+///|
+pub fn PpmCodec::inspect_header(
+  _self : PpmCodec,
+  data : Bytes,
+) -> PpmHeader raise @core.ImageError {
+  match @image.decode_dimensions(data) {
+    Some((width, height)) if @core.detect_format(
+      data,
+    ) is @core.ImageFormat::Ppm => { width, height, maxval: 255, }
+    _ => raise @core.ImageError::invalid_header("invalid PPM P6 header")
+  }
+}
+
+///|
+pub fn PpmCodec::encode_with(
+  _self : PpmCodec,
+  img : @core.Image,
+  opts : PpmOptions,
+) -> Bytes raise @core.ImageError {
+  guard opts.maxval == 255 else {
+    raise @core.ImageError::unsupported("PPM P6 requires maxval=255")
+  }
+  @image.encode(img, @core.ImageFormat::Ppm)
+}
+
+///|
+pub fn PpmCodec::decode_with(
+  _self : PpmCodec,
+  data : Bytes,
+  opts : PpmOptions,
+) -> @core.Image raise @core.ImageError {
+  guard opts.maxval == 255 else {
+    raise @core.ImageError::unsupported("PPM P6 requires maxval=255")
+  }
+  guard @core.detect_format(data) is @core.ImageFormat::Ppm else {
+    raise @core.ImageError::invalid_header("expected PPM P6 data")
+  }
+  @image.decode(data)
+}
+
+///|
+pub impl ImageCodec for PpmCodec {
+  type Header = PpmHeader
+  type Options = PpmOptions
+  fn format_tag(self) {
+    self.format_tag()
+  }
+  fn inspect_header(self, data) {
+    self.inspect_header(data)
+  }
+  fn encode_with(self, img, opts) {
+    self.encode_with(img, opts)
+  }
+  fn decode_with(self, data, opts) {
+    self.decode_with(data, opts)
+  }
+}
+
+///|
+/// Zero-boxing monomorphized codec format tag query.
+#graft.monomorph
+pub fn[C : ImageCodec] codec_format(codec : C) -> @core.ImageFormat {
+  codec.format_tag()
+}
+
+///|
+/// Zero-boxing monomorphized typed header inspection returning `C::Header`.
+#graft.monomorph
+pub fn[C : ImageCodec] codec_inspect(
+  codec : C,
+  data : Bytes,
+) -> C::Header raise @core.ImageError {
+  codec.inspect_header(data)
+}
+
+///|
+/// Zero-boxing monomorphized typed encode accepting `C::Options`.
+#graft.monomorph
+pub fn[C : ImageCodec] codec_encode(
+  codec : C,
+  img : @core.Image,
+  opts : C::Options,
+) -> Bytes raise @core.ImageError {
+  codec.encode_with(img, opts)
+}
+
+///|
+/// Zero-boxing monomorphized typed decode accepting `C::Options`.
+#graft.monomorph
+pub fn[C : ImageCodec] codec_decode(
+  codec : C,
+  data : Bytes,
+  opts : C::Options,
+) -> @core.Image raise @core.ImageError {
+  codec.decode_with(data, opts)
+}
+
+///|
+#doc(hidden)
+pub fn check_codec_budget(
+  data : Bytes,
+  budget : @pixel.DecodeBudget,
+) -> Unit raise @core.ImageError {
+  match @image.decode_dimensions(data) {
+    Some((w, h)) => {
+      let _ = @pixel.check_budget(w, h, 4, budget)
+    }
+    None =>
+      raise @core.ImageError::invalid_header(
+        "unable to read image dimensions before budgeted decode",
+      )
+  }
+}
+
+///|
+/// Budget-checked codec decode validating image dimensions against the ambient
+/// `using (budget : @pixel.DecodeBudget)` before full pixel decompression.
+#graft.monomorph
+pub fn[C : ImageCodec] codec_decode_budgeted(
+  codec : C,
+  data : Bytes,
+  opts : C::Options,
+) using (budget : @pixel.DecodeBudget) -> @core.Image raise @core.ImageError {
+  check_codec_budget(data, budget)
+  codec.decode_with(data, opts)
+}

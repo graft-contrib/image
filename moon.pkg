@@ -1,0 +1,16 @@
+import {
+  "graft-contrib/image/core",
+  "graft-contrib/image/png",
+  "graft-contrib/image/jpeg",
+  "graft-contrib/image/qoi",
+  "graft-contrib/image/ops",
+}
+
+import {
+  "graft-contrib/image",
+  "graft-contrib/image/core",
+  "graft-contrib/image/ops",
+  "graft-contrib/image/png",
+} for "test"
+
+pkgtype(kind: "library")

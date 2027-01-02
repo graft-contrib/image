@@ -1,0 +1,18 @@
+import {
+  "graft-contrib/image/core",
+  "moonbitlang/core/math",
+}
+
+import {
+  "graft-contrib/color",
+  "graft-contrib/image/core",
+  "graft-contrib/image/pixel",
+} for "test"
+
+import {
+  "graft-contrib/image/core",
+} for "wbtest"
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

@@ -1,0 +1,200 @@
+///|
+fn make_attr_site(
+  item_name : String,
+  raw_body : String,
+  is_enum~ : Bool = false,
+  item_pub~ : Bool = true,
+  type_params~ : Array[String] = [],
+) -> @elab.DeclSite {
+  let vis : @elab.Visibility = if item_pub { Pub } else { Default }
+  let target : @elab.DeclView = if is_enum {
+    Enum(
+      {
+        name: item_name,
+        pkg: "test_pkg",
+        vis,
+        is_error: false,
+        type_params,
+        variants: [],
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    )
+  } else {
+    Struct(
+      {
+        name: item_name,
+        pkg: "test_pkg",
+        vis,
+        type_params,
+        fields: [],
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    )
+  }
+  let args_span = @elab.Span::new(File(0), 0, raw_body.length())
+  Attr(
+    macro_alias="image",
+    name="kernel",
+    target~,
+    args=@elab.Syntax::from_raw(raw_body, kind=AttrArgs, span=args_span),
+    span=args_span,
+  )
+}
+
+///|
+fn run_kernel(site : @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail {
+  macro_kernel(@elab.DeclCtx::mock(pkg_name="test_pkg"), site)
+}
+
+///|
+fn decl_out_code(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) | Replace(items) => items.render_debug()
+  }
+}
+
+///|
+fn decl_out_detail(out : @elab.DeclOut) -> String {
+  match out {
+    Items(detail~, ..) => detail
+    Replace(_) => ""
+  }
+}
+
+///|
+fn expect_kernel_fail(site : @elab.DeclSite) -> @elab.Diag raise {
+  try {
+    let _ = run_kernel(site)
+    fail("expected macro_kernel to fail")
+  } catch {
+    @elab.ElabFail::Failed(diag) => diag
+    _ => fail("unexpected ElabFail variant")
+  }
+}
+
+///|
+test "plugin: valid 3x3 Gaussian, SobelX zero-tap pruning, and 1x3 separable kernel" {
+  let gauss = run_kernel(
+    make_attr_site(
+      "Gaussian3x3",
+      "rows = [[1, 2, 1], [2, 4, 2], [1, 2, 1]], divisor = 16, normalize = true",
+    ),
+  )
+  let gauss_code = decl_out_code(gauss)
+  assert_true(decl_out_detail(gauss).contains("3x3, sum=16, div=16, taps=9"))
+  assert_true(gauss_code.contains("pub fn Gaussian3x3::apply_rgba8("))
+  assert_true(gauss_code.contains("pub fn Gaussian3x3::apply_luma8("))
+  assert_true(gauss_code.contains("pub fn Gaussian3x3::sample_rgba8("))
+
+  let sobel = run_kernel(
+    make_attr_site(
+      "SobelX",
+      "rows = \"-1 0 1; -2 0 2; -1 0 1\", divisor = 1, normalize = false",
+    ),
+  )
+  let sobel_code = decl_out_code(sobel)
+  assert_true(decl_out_detail(sobel).contains("3x3, sum=0, div=1, taps=6"))
+  assert_true(!sobel_code.contains("o_0_1"))
+  assert_true(!sobel_code.contains("o_1_1"))
+  assert_true(!sobel_code.contains("o_2_1"))
+
+  let horiz = run_kernel(
+    make_attr_site(
+      "Box1x3",
+      "width = 3, height = 1, weights = [1, 1, 1], normalize = true",
+    ),
+  )
+  assert_true(decl_out_detail(horiz).contains("3x1, sum=3, div=3, taps=3"))
+
+  let spaced_neg = run_kernel(
+    make_attr_site(
+      "SharpenSpaced",
+      "rows = [[0, - 1, 0], [- 1, 5, - 1], [0, - 1, 0]], divisor = 1, normalize = true",
+    ),
+  )
+  assert_true(decl_out_detail(spaced_neg).contains("3x3, sum=1, div=1, taps=5"))
+}
+
+///|
+test "plugin: rejects even dimensions, jagged rows, zero divisor, and zero-sum normalize" {
+  let invalid_cases : Array[#(
+    name : String,
+    body : String,
+    expected : String,
+  )] = [
+    #(
+      name = "EvenW",
+      body = "rows = [[1, 1], [1, 1]], normalize = true",
+      expected = "odd positive dimensions",
+    ),
+    #(
+      name = "EvenH",
+      body = "rows = [[1, 2, 1], [1, 2, 1]]",
+      expected = "odd positive dimensions",
+    ),
+    #(
+      name = "Jagged",
+      body = "rows = [[1, 2, 1], [2, 4], [1, 2, 1]]",
+      expected = "jagged matrix",
+    ),
+    #(
+      name = "ZeroDiv",
+      body = "rows = [[1, 2, 1], [2, 4, 2], [1, 2, 1]], divisor = 0",
+      expected = "cannot be 0",
+    ),
+    #(
+      name = "BadSobel",
+      body = "rows = [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], normalize = true",
+      expected = "cannot normalize a zero-sum kernel",
+    ),
+    #(
+      name = "BadDiv",
+      body = "rows = [[1, 2, 1], [2, 4, 2], [1, 2, 1]], divisor = 8, normalize = true",
+      expected = "to equal weight sum (16)",
+    ),
+    #(
+      name = "ZeroK",
+      body = "rows = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]",
+      expected = "all 9 weights are zero",
+    ),
+  ]
+  for c in invalid_cases {
+    let diag = expect_kernel_fail(make_attr_site(c.name, c.body))
+    assert_true(diag.message.contains(c.expected))
+  }
+
+  let on_enum = expect_kernel_fail(
+    make_attr_site("NotStruct", "rows = [[1]]", is_enum=true),
+  )
+  assert_true(on_enum.message.contains("only be attached to a struct"))
+
+  let generic_struct = expect_kernel_fail(
+    make_attr_site("GenericK", "rows = [[1, 2, 1]]", type_params=["T"]),
+  )
+  assert_true(generic_struct.message.contains("generic struct 'GenericK'"))
+
+  let sum_ov_body = "rows = [[2000000000, 2000000000, 1]], normalize = false"
+  let sum_ov = expect_kernel_fail(make_attr_site("OverflowSum", sum_ov_body))
+  assert_true(sum_ov.message.contains("overflows Int32"))
+  assert_eq(
+    sum_ov_body.clamped_view(
+      start=sum_ov.span.start,
+      end=sum_ov.span.end,
+    ).to_owned(),
+    "rows",
+  )
+
+  let div_body = "rows = [[1, 2, 1], [2, 4, 2], [1, 2, 1]], divisor = 0"
+  let div_err = expect_kernel_fail(make_attr_site("ZeroDivSpan", div_body))
+  assert_eq(
+    div_body.clamped_view(
+      start=div_err.span.start,
+      end=div_err.span.end,
+    ).to_owned(),
+    "divisor",
+  )
+}

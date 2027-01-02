@@ -1,0 +1,43 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image"
+
+import {
+  "graft-contrib/image/core",
+  "graft-contrib/image/ops",
+}
+
+// Values
+pub fn decode(Bytes) -> @core.Image raise @core.ImageError
+
+pub fn decode_dimensions(Bytes) -> (Int32, Int32)?
+
+pub fn decode_local(Bytes) -> @core.Image raise @core.ImageError
+
+pub fn detect_format(Bytes) -> @core.ImageFormat
+
+pub fn encode(@core.Image, @core.ImageFormat) -> Bytes raise @core.ImageError
+
+pub fn normalize_shm_to_bgra(Bytes, width~ : Int32, height~ : Int32, stride~ : Int32, fourcc~ : UInt32, y_invert? : Bool) -> Bytes
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+pub using @ops {type DitherMode}
+
+pub using @ops {type FitMode}
+
+pub using @core {type Image}
+
+pub using @core {type ImageError}
+
+pub using @core {type ImageFormat}
+
+pub using @ops {type IndexedImage}
+
+pub using @core {type PixelFormat}
+
+pub using @ops {type ResizeFilter}
+
+// Traits

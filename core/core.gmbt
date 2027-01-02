@@ -1,0 +1,334 @@
+///|
+/// Pixel channel layout stored in an `Image` buffer.
+#derive(Debug, Eq)
+pub(all) enum PixelFormat {
+  Rgba8
+  Rgb8
+  Bgra8
+  Luma8
+  PremulRgba8
+}
+
+///|
+/// Bytes per pixel for this format.
+pub fn PixelFormat::bytes_per_pixel(self : PixelFormat) -> Int32 {
+  match self {
+    Rgba8 | Bgra8 | PremulRgba8 => 4
+    Rgb8 => 3
+    Luma8 => 1
+  }
+}
+
+///|
+/// Container / codec format identified from magic bytes or extension.
+#derive(Debug, Eq)
+pub(all) enum ImageFormat {
+  Png
+  Jpeg
+  Qoi
+  Ppm
+  Webp
+  Svg
+  Unknown
+}
+
+///|
+/// Errors raised or returned by image decoders and encoders.
+#derive(Debug, Eq)
+pub suberror ImageError {
+  InvalidHeader(String)
+  Unsupported(String)
+  CorruptData(String)
+  InvalidDimensions(String)
+}
+
+///|
+/// Immutable raster image buffer.
+#derive(Debug, Eq)
+pub(all) struct Image {
+  width : Int32
+  height : Int32
+  format : PixelFormat
+  data : Bytes
+}
+
+///|
+// Generated `ImageError::*` constructors via `graft/vm` macro.
+const ErrorCtors = @img_gen.error_ctors! {
+  invalid_header: InvalidHeader;
+  unsupported: Unsupported;
+  corrupt_data: CorruptData;
+  invalid_dimensions: InvalidDimensions;
+}
+
+///|
+fn checked_pixel_byte_len(w : Int32, h : Int32, bpp : Int32) -> Int32? {
+  if w <= 0 || h <= 0 || bpp <= 0 {
+    return None
+  }
+  let total = w.to_int64() * h.to_int64() * bpp.to_int64()
+  if total <= 0L || total > 0x7FFF_FFFFL { None } else { Some(total.to_int()) }
+}
+
+///|
+/// Creates an `Image` from raw pixel bytes. Raises `ImageError` if dimensions or byte length are invalid.
+pub fn Image::new(
+  width : Int32,
+  height : Int32,
+  format : PixelFormat,
+  data : Bytes,
+) -> Image raise ImageError {
+  match checked_pixel_byte_len(width, height, format.bytes_per_pixel()) {
+    None =>
+      raise InvalidDimensions(
+        @fmt.format!("invalid image dimensions {}x{}", width, height),
+      )
+    Some(expected) =>
+      if data.length() < expected {
+        raise CorruptData(
+          @fmt.format!(
+            "image buffer too short: got {}, expected {}",
+            data.length(),
+            expected,
+          ),
+        )
+      } else {
+        { width, height, format, data, }
+      }
+  }
+}
+
+///|
+fn clamp_u8_i32(v : Int32) -> Byte {
+  if v <= 0 {
+    b'\x00'
+  } else if v >= 255 { b'\xFF' } else { v.to_byte() }
+}
+
+///|
+fn unpremul_channel(c : Int32, a : Int32) -> Byte {
+  if a <= 0 {
+    b'\x00'
+  } else if a >= 255 {
+    clamp_u8_i32(c)
+  } else {
+    ((c * 255 + a / 2) / a) |> clamp_u8_i32
+  }
+}
+
+///|
+fn premul_channel(c : Int32, a : Int32) -> Byte {
+  ((c * a + 127) / 255) |> clamp_u8_i32
+}
+
+///|
+/// Converts this image into straight-alpha `Rgba8` format.
+pub fn Image::to_rgba8(self : Image) -> Image {
+  if self.format is Rgba8 {
+    return self
+  }
+  let count = self.width * self.height
+  let out = FixedArray::make(count * 4, b'\x00')
+  match self.format {
+    Rgba8 => return self
+    Rgb8 => {
+      for i in 0..<count {
+        let s = i * 3
+        let d = i * 4
+        out[d] = self.data[s]
+        out[d + 1] = self.data[s + 1]
+        out[d + 2] = self.data[s + 2]
+        out[d + 3] = b'\xFF'
+      }
+    }
+    Bgra8 => {
+      for i in 0..<count {
+        let o = i * 4
+        out[o] = self.data[o + 2]
+        out[o + 1] = self.data[o + 1]
+        out[o + 2] = self.data[o]
+        out[o + 3] = self.data[o + 3]
+      }
+    }
+    Luma8 => {
+      for i in 0..<count {
+        let g = self.data[i]
+        let d = i * 4
+        out[d] = g
+        out[d + 1] = g
+        out[d + 2] = g
+        out[d + 3] = b'\xFF'
+      }
+    }
+    PremulRgba8 => {
+      for i in 0..<count {
+        let o = i * 4
+        let a = self.data[o + 3].to_int()
+        out[o] = unpremul_channel(self.data[o].to_int(), a)
+        out[o + 1] = unpremul_channel(self.data[o + 1].to_int(), a)
+        out[o + 2] = unpremul_channel(self.data[o + 2].to_int(), a)
+        out[o + 3] = a.to_byte()
+      }
+    }
+  }
+  {
+    width: self.width,
+    height: self.height,
+    format: .Rgba8,
+    data: Bytes::from_array(out),
+  }
+}
+
+///|
+// Generated `Image::to_rgb8`, `Image::to_bgra8`, and `Image::to_premul_rgba8`
+// converters via `graft/vm` macro.
+const PixelConverters = @img_gen.pixel_converters! {
+  rgb8;
+  bgra8;
+  premul_rgba8;
+}
+
+///|
+/// Reads the pixel at `(x, y)` as a straight-alpha `@color.Color`.
+/// Returns `@color.Color::transparent()` for out-of-bounds coordinates.
+pub fn Image::pixel_rgba(self : Image, x : Int32, y : Int32) -> @color.Color {
+  if x < 0 || y < 0 || x >= self.width || y >= self.height {
+    return @color.Color::transparent()
+  }
+  let idx = y * self.width + x
+  match self.format {
+    Rgba8 => {
+      let o = idx * 4
+      @color.Color::rgba(
+        self.data[o].to_int(),
+        self.data[o + 1].to_int(),
+        self.data[o + 2].to_int(),
+        self.data[o + 3].to_int(),
+      )
+    }
+    Rgb8 => {
+      let o = idx * 3
+      @color.Color::rgb(
+        self.data[o].to_int(),
+        self.data[o + 1].to_int(),
+        self.data[o + 2].to_int(),
+      )
+    }
+    Bgra8 => {
+      let o = idx * 4
+      @color.Color::rgba(
+        self.data[o + 2].to_int(),
+        self.data[o + 1].to_int(),
+        self.data[o].to_int(),
+        self.data[o + 3].to_int(),
+      )
+    }
+    Luma8 => {
+      let g = self.data[idx].to_int()
+      @color.Color::rgb(g, g, g)
+    }
+    PremulRgba8 => {
+      let o = idx * 4
+      let a = self.data[o + 3].to_int()
+      @color.Color::rgba(
+        unpremul_channel(self.data[o].to_int(), a).to_int(),
+        unpremul_channel(self.data[o + 1].to_int(), a).to_int(),
+        unpremul_channel(self.data[o + 2].to_int(), a).to_int(),
+        a,
+      )
+    }
+  }
+}
+
+///|
+/// Detects image format from leading magic bytes.
+pub fn detect_format(data : Bytes) -> ImageFormat {
+  match data[:] {
+    [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] => return Png
+    [0xFF, 0xD8, 0xFF, ..] => return Jpeg
+    [b'q', b'o', b'i', b'f', ..] => return Qoi
+    [b'P', b'6', b'\n' | b' ' | b'\t' | b'\r', ..] => return Ppm
+    [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] =>
+      return Webp
+    _ => ()
+  }
+  let n = data.length()
+  let mut i = 0
+  if n >= 3 && data[0] == b'\xEF' && data[1] == b'\xBB' && data[2] == b'\xBF' {
+    i = 3
+  }
+  while i < n &&
+    (data[i] == b' ' ||
+      data[i] == b'\t' ||
+      data[i] == b'\r' ||
+      data[i] == b'\n') {
+    i += 1
+  }
+  if i + 4 <= n && data[i] == b'<' {
+    let limit = if i + 256 < n { i + 256 } else { n }
+    for j in i..<(limit - 3) {
+      if data[j] == b'<' &&
+        (data[j + 1] == b's' || data[j + 1] == b'S') &&
+        (data[j + 2] == b'v' || data[j + 2] == b'V') &&
+        (data[j + 3] == b'g' || data[j + 3] == b'G') {
+        return Svg
+      }
+    }
+  }
+  Unknown
+}
+
+///|
+// Generated branch-free 32bpp SHM row swizzlers across `(swap_rb, force_opaque)`.
+const ShmSwizzlers = @img_gen.shm_swizzlers! { bgra32 }
+
+///|
+/// Normalizes a Wayland SHM / DRM pixel buffer into tightly packed 32bpp
+/// little-endian BGRA bytes (opaque alpha for `XRGB`/`XBGR` formats, optional
+/// vertical flip for `Y_INVERT` captures).
+///
+/// Supported format codes:
+/// - `0U` (`WL_SHM_FORMAT_ARGB8888`) / `0x34325241U` (`AR24`): B,G,R,A
+/// - `1U` (`WL_SHM_FORMAT_XRGB8888`) / `0x34325258U` (`XR24`): B,G,R,X → A=255
+/// - `0x34324241U` (`AB24`): R,G,B,A → swapped to B,G,R,A
+/// - `0x34324258U` (`XB24`): R,G,B,X → swapped to B,G,R,255
+pub fn normalize_shm_to_bgra(
+  raw : Bytes,
+  width~ : Int32,
+  height~ : Int32,
+  stride~ : Int32,
+  fourcc~ : UInt32,
+  y_invert~ : Bool = false,
+) -> Bytes {
+  if width <= 0 || height <= 0 {
+    return b""
+  }
+  let row_bytes64 = width.to_int64() * 4L
+  if stride.to_int64() < row_bytes64 ||
+    row_bytes64 * height.to_int64() > 0x7FFF_FFFFL {
+    return b""
+  }
+  let row_bytes = width * 4
+  let swap_rb = fourcc == 0x3432_4241U || fourcc == 0x3432_4258U
+  let force_opaque = fourcc == 1U ||
+    fourcc == 0x3432_5258U ||
+    fourcc == 0x3432_4258U
+  let out = FixedArray::make(row_bytes * height, b'\x00')
+  let mut dst = 0
+  for y in 0..<height {
+    let src_y = if y_invert { height - 1 - y } else { y }
+    let row_off64 = src_y.to_int64() * stride.to_int64()
+    if row_off64 + row_bytes64 > raw.length().to_int64() {
+      return Bytes::from_array(out[:dst])
+    }
+    let row_off = row_off64.to_int()
+    match (swap_rb, force_opaque) {
+      (false, false) => shm_copy_row(raw, row_off, width, out, dst)
+      (false, true) => shm_copy_row_opaque(raw, row_off, width, out, dst)
+      (true, false) => shm_swap_row(raw, row_off, width, out, dst)
+      (true, true) => shm_swap_row_opaque(raw, row_off, width, out, dst)
+    }
+    dst += row_bytes
+  }
+  Bytes::from_array(out)
+}

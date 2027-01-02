@@ -1,0 +1,7 @@
+import {
+  "graft-contrib/color",
+  "graft-contrib/image/core",
+  "moonbitlang/core/math",
+}
+
+pkgtype(kind: "library")

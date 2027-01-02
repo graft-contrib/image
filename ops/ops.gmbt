@@ -1,0 +1,752 @@
+///|
+/// Resampling filter kernel for `resize` and `fit`.
+#derive(Debug, Eq)
+pub(all) enum ResizeFilter {
+  Nearest
+  Bilinear
+  Area
+  CatmullRom
+  Lanczos3
+}
+
+///|
+/// Fitting policy for `fit`.
+#derive(Debug, Eq)
+pub(all) enum FitMode {
+  Exact
+  Contain
+  Cover
+}
+
+///|
+/// Error diffusion dithering algorithm used during color quantization.
+#derive(Debug, Eq)
+pub(all) enum DitherMode {
+  None
+  FloydSteinberg
+  Atkinson
+}
+
+///|
+/// Palette-indexed image produced by `quantize_median_cut`.
+#derive(Debug, Eq)
+pub(all) struct IndexedImage {
+  width : Int32
+  height : Int32
+  palette : Array[@color.Color]
+  indices : FixedArray[Byte]
+  transparent_index : Int32?
+}
+
+///|
+fn[T : Compare] clamp_range(v : T, lo : T, hi : T) -> T {
+  if v < lo {
+    lo
+  } else if v > hi { hi } else { v }
+}
+
+///|
+fn clamp_i32(v : Int32, lo : Int32, hi : Int32) -> Int32 {
+  clamp_range(v, lo, hi)
+}
+
+///|
+fn clamp_f64(v : Double, lo : Double, hi : Double) -> Double {
+  clamp_range(v, lo, hi)
+}
+
+///|
+fn clamp_u8_f64(v : Double) -> Byte {
+  let n = (v + 0.5).to_int()
+  if n <= 0 {
+    b'\x00'
+  } else if n >= 255 { b'\xFF' } else { n.to_byte() }
+}
+
+///|
+const PI : Double = 3.14159265358979323846
+
+///|
+fn sinc(x : Double) -> Double {
+  let ax = x.abs()
+  if ax < 1.0e-8 {
+    1.0
+  } else {
+    let px = PI * x
+    @math.sin(px) / px
+  }
+}
+
+///|
+fn kernel_weight(filter : ResizeFilter, x : Double) -> Double {
+  let ax = x.abs()
+  match filter {
+    Nearest => if ax < 0.5 { 1.0 } else { 0.0 }
+    Bilinear => if ax < 1.0 { 1.0 - ax } else { 0.0 }
+    Area => if ax <= 0.5 { 1.0 } else { 0.0 }
+    CatmullRom =>
+      if ax < 1.0 {
+        1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0
+      } else if ax < 2.0 {
+        -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0
+      } else {
+        0.0
+      }
+    Lanczos3 => if ax < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+  }
+}
+
+///|
+fn filter_support(filter : ResizeFilter) -> Double {
+  match filter {
+    Nearest => 0.5
+    Bilinear => 1.0
+    Area => 0.5
+    CatmullRom => 2.0
+    Lanczos3 => 3.0
+  }
+}
+
+///|
+priv struct WeightRow {
+  start : Int32
+  weights : Array[Double]
+}
+
+///|
+fn build_weights(
+  src_len : Int32,
+  dst_len : Int32,
+  filter : ResizeFilter,
+) -> Array[WeightRow] {
+  let rows : Array[WeightRow] = []
+  let ratio = src_len.to_double() / dst_len.to_double()
+  let scale = if ratio > 1.0 { ratio } else { 1.0 }
+  let support = filter_support(filter) * scale
+  for i in 0..<dst_len {
+    let center = (i.to_double() + 0.5) * ratio - 0.5
+    let left_raw = (center - support).floor().to_int()
+    let right_raw = (center + support).ceil().to_int()
+    let left = clamp_i32(left_raw, 0, src_len - 1)
+    let right = clamp_i32(right_raw, 0, src_len - 1)
+    let ws : Array[Double] = []
+    let mut sum = 0.0
+    for s in left..<=right {
+      let w = kernel_weight(filter, (s.to_double() - center) / scale)
+      ws.push(w)
+      sum += w
+    }
+    if sum.abs() > 1.0e-12 {
+      for k in 0..<ws.length() {
+        ws[k] = ws[k] / sum
+      }
+    } else if !ws.is_empty() {
+      let nearest = clamp_i32((center + 0.5).to_int(), left, right)
+      for k in 0..<ws.length() {
+        ws[k] = if left + k == nearest { 1.0 } else { 0.0 }
+      }
+    }
+    rows.push({ start: left, weights: ws, })
+  }
+  rows
+}
+
+///|
+/// Separable 2-pass image resize operating in premultiplied floating-point RGBA
+/// to prevent dark fringes around transparent edges.
+pub fn resize(
+  img : @core.Image,
+  dst_w : Int32,
+  dst_h : Int32,
+  filter~ : ResizeFilter = Lanczos3,
+) -> @core.Image {
+  if dst_w <= 0 || dst_h <= 0 || img.width <= 0 || img.height <= 0 {
+    return img
+  }
+  let src = img.to_rgba8()
+  let sw = src.width
+  let sh = src.height
+  if sw == dst_w && sh == dst_h {
+    return src
+  }
+  if filter is Nearest {
+    let out = FixedArray::make(dst_w * dst_h * 4, b'\x00')
+    for y in 0..<dst_h {
+      let sy = clamp_i32(y * sh / dst_h, 0, sh - 1)
+      for x in 0..<dst_w {
+        let sx = clamp_i32(x * sw / dst_w, 0, sw - 1)
+        let so = (sy * sw + sx) * 4
+        let doff = (y * dst_w + x) * 4
+        out[doff] = src.data[so]
+        out[doff + 1] = src.data[so + 1]
+        out[doff + 2] = src.data[so + 2]
+        out[doff + 3] = src.data[so + 3]
+      }
+    }
+    return {
+      width: dst_w,
+      height: dst_h,
+      format: Rgba8,
+      data: Bytes::from_array(out),
+    }
+  }
+
+  let hweights = build_weights(sw, dst_w, filter)
+  let vweights = build_weights(sh, dst_h, filter)
+
+  let tmp = FixedArray::make(dst_w * sh * 4, 0.0)
+  for y in 0..<sh {
+    let row_src = y * sw * 4
+    let row_dst = y * dst_w * 4
+    for x in 0..<dst_w {
+      let wr = hweights[x]
+      let mut r = 0.0
+      let mut g = 0.0
+      let mut b = 0.0
+      let mut a = 0.0
+      for k in 0..<wr.weights.length() {
+        let w = wr.weights[k]
+        if w == 0.0 {
+          continue
+        }
+        let so = row_src + (wr.start + k) * 4
+        let sa = src.data[so + 3].to_int().to_double() / 255.0
+        let wa = w * sa
+        r += src.data[so].to_int().to_double() * wa
+        g += src.data[so + 1].to_int().to_double() * wa
+        b += src.data[so + 2].to_int().to_double() * wa
+        a += wa
+      }
+      let doff = row_dst + x * 4
+      tmp[doff] = r
+      tmp[doff + 1] = g
+      tmp[doff + 2] = b
+      tmp[doff + 3] = a
+    }
+  }
+
+  let out = FixedArray::make(dst_w * dst_h * 4, b'\x00')
+  for y in 0..<dst_h {
+    let wr = vweights[y]
+    for x in 0..<dst_w {
+      let mut r = 0.0
+      let mut g = 0.0
+      let mut b = 0.0
+      let mut a = 0.0
+      for k in 0..<wr.weights.length() {
+        let w = wr.weights[k]
+        if w == 0.0 {
+          continue
+        }
+        let so = ((wr.start + k) * dst_w + x) * 4
+        r += tmp[so] * w
+        g += tmp[so + 1] * w
+        b += tmp[so + 2] * w
+        a += tmp[so + 3] * w
+      }
+      let doff = (y * dst_w + x) * 4
+      let ca = clamp_f64(a, 0.0, 1.0)
+      if ca <= 1.0e-5 {
+        out[doff] = b'\x00'
+        out[doff + 1] = b'\x00'
+        out[doff + 2] = b'\x00'
+        out[doff + 3] = b'\x00'
+      } else {
+        out[doff] = clamp_u8_f64(r / ca)
+        out[doff + 1] = clamp_u8_f64(g / ca)
+        out[doff + 2] = clamp_u8_f64(b / ca)
+        out[doff + 3] = clamp_u8_f64(ca * 255.0)
+      }
+    }
+  }
+  { width: dst_w, height: dst_h, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+/// Crops a rectangular region `(x, y, w, h)` from `img` (clamped to bounds).
+pub fn crop(
+  img : @core.Image,
+  x : Int32,
+  y : Int32,
+  w : Int32,
+  h : Int32,
+) -> @core.Image {
+  let src = img.to_rgba8()
+  let x0 = clamp_i32(x, 0, src.width)
+  let y0 = clamp_i32(y, 0, src.height)
+  let x1 = clamp_i32(x0 + w, x0, src.width)
+  let y1 = clamp_i32(y0 + h, y0, src.height)
+  let cw = x1 - x0
+  let ch = y1 - y0
+  if cw <= 0 || ch <= 0 {
+    return src
+  }
+  let out = FixedArray::make(cw * ch * 4, b'\x00')
+  for row in 0..<ch {
+    let sy = y0 + row
+    for col in 0..<cw {
+      let sx = x0 + col
+      let so = (sy * src.width + sx) * 4
+      let doff = (row * cw + col) * 4
+      out[doff] = src.data[so]
+      out[doff + 1] = src.data[so + 1]
+      out[doff + 2] = src.data[so + 2]
+      out[doff + 3] = src.data[so + 3]
+    }
+  }
+  { width: cw, height: ch, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+/// Resizes `img` to fit `(target_w, target_h)` according to `mode`.
+pub fn fit(
+  img : @core.Image,
+  target_w : Int32,
+  target_h : Int32,
+  mode~ : FitMode = Contain,
+  filter~ : ResizeFilter = Lanczos3,
+) -> @core.Image {
+  if target_w <= 0 || target_h <= 0 || img.width <= 0 || img.height <= 0 {
+    return img
+  }
+  let sw = img.width.to_double()
+  let sh = img.height.to_double()
+  let tw = target_w.to_double()
+  let th = target_h.to_double()
+  match mode {
+    Exact => resize(img, target_w, target_h, filter~)
+    Contain => {
+      let sx = tw / sw
+      let sy = th / sh
+      let s = if sx < sy { sx } else { sy }
+      let dw = clamp_i32((sw * s + 0.5).to_int(), 1, target_w)
+      let dh = clamp_i32((sh * s + 0.5).to_int(), 1, target_h)
+      resize(img, dw, dh, filter~)
+    }
+    Cover => {
+      let sx = tw / sw
+      let sy = th / sh
+      let s = if sx > sy { sx } else { sy }
+      let rw = (tw / s + 0.5).to_int()
+      let rh = (th / s + 0.5).to_int()
+      let cw = clamp_i32(rw, 1, img.width)
+      let ch = clamp_i32(rh, 1, img.height)
+      let cx = (img.width - cw) / 2
+      let cy = (img.height - ch) / 2
+      crop(img, cx, cy, cw, ch) |> resize(target_w, target_h, filter~)
+    }
+  }
+}
+
+///|
+// Generated separable box-blur passes, point-filter transforms (`grayscale`,
+// `sepia`, `brightness_contrast`), and Floyd-Steinberg / Atkinson error-diffusion
+// tap kernels via `graft/vm` macro.
+const OpsKernels = @img_gen.ops_kernels! {
+  box_blur_passes;
+  point_filters;
+  dither_taps;
+}
+
+///|
+/// Applies a 3-pass separable box blur approximating a Gaussian blur of `radius`.
+pub fn blur(img : @core.Image, radius : Double) -> @core.Image {
+  let src = img.to_rgba8()
+  let r = (radius + 0.5).to_int()
+  if r <= 0 || src.width <= 0 || src.height <= 0 {
+    return src
+  }
+  let w = src.width
+  let h = src.height
+  let cur = FixedArray::make(w * h * 4, b'\x00')
+  let tmp = FixedArray::make(w * h * 4, b'\x00')
+  for i in 0..<(w * h * 4) {
+    cur[i] = src.data[i]
+  }
+  let ksize = r * 2 + 1
+  for _ in 0..<3 {
+    box_blur_pass_h(cur, tmp, w, h, r, ksize)
+    box_blur_pass_v(tmp, cur, w, h, r, ksize)
+  }
+  { width: w, height: h, format: Rgba8, data: Bytes::from_array(cur), }
+}
+
+///|
+/// Pixelates `img` into blocks of `block_size` pixels.
+pub fn pixelate(img : @core.Image, block_size : Int32) -> @core.Image {
+  let src = img.to_rgba8()
+  if block_size <= 1 || src.width <= 0 || src.height <= 0 {
+    return src
+  }
+  let w = src.width
+  let h = src.height
+  let out = FixedArray::make(w * h * 4, b'\x00')
+  let mut by = 0
+  while by < h {
+    let y_end = if by + block_size < h { by + block_size } else { h }
+    let mut bx = 0
+    while bx < w {
+      let x_end = if bx + block_size < w { bx + block_size } else { w }
+      let mut sr = 0
+      let mut sg = 0
+      let mut sb = 0
+      let mut sa = 0
+      let mut cnt = 0
+      for y in by..<y_end {
+        for x in bx..<x_end {
+          let o = (y * w + x) * 4
+          sr += src.data[o].to_int()
+          sg += src.data[o + 1].to_int()
+          sb += src.data[o + 2].to_int()
+          sa += src.data[o + 3].to_int()
+          cnt += 1
+        }
+      }
+      let mr = (sr / cnt).to_byte()
+      let mg = (sg / cnt).to_byte()
+      let mb = (sb / cnt).to_byte()
+      let ma = (sa / cnt).to_byte()
+      for y in by..<y_end {
+        for x in bx..<x_end {
+          let o = (y * w + x) * 4
+          out[o] = mr
+          out[o + 1] = mg
+          out[o + 2] = mb
+          out[o + 3] = ma
+        }
+      }
+      bx += block_size
+    }
+    by += block_size
+  }
+  { width: w, height: h, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+/// Applies a radial edge vignette (`strength` in `[0.0, 1.0]`).
+pub fn vignette(img : @core.Image, strength : Double) -> @core.Image {
+  let src = img.to_rgba8()
+  let s = clamp_f64(strength, 0.0, 1.0)
+  if s <= 0.001 {
+    return src
+  }
+  let w = src.width
+  let h = src.height
+  let cx = w.to_double() * 0.5
+  let cy = h.to_double() * 0.5
+  let max_r2 = cx * cx + cy * cy
+  let out = FixedArray::make(w * h * 4, b'\x00')
+  for y in 0..<h {
+    let dy = y.to_double() + 0.5 - cy
+    for x in 0..<w {
+      let dx = x.to_double() + 0.5 - cx
+      let d2 = (dx * dx + dy * dy) / max_r2
+      let gain = clamp_f64(1.0 - s * d2, 0.0, 1.0)
+      let o = (y * w + x) * 4
+      out[o] = clamp_u8_f64(src.data[o].to_int().to_double() * gain)
+      out[o + 1] = clamp_u8_f64(src.data[o + 1].to_int().to_double() * gain)
+      out[o + 2] = clamp_u8_f64(src.data[o + 2].to_int().to_double() * gain)
+      out[o + 3] = src.data[o + 3]
+    }
+  }
+  { width: w, height: h, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+priv struct ColorBox {
+  samples : Array[(Int32, Int32, Int32)]
+}
+
+///|
+fn ColorBox::channel_range(self : ColorBox) -> (Int32, Int32) {
+  let mut rmin = 255
+  let mut rmax = 0
+  let mut gmin = 255
+  let mut gmax = 0
+  let mut bmin = 255
+  let mut bmax = 0
+  for p in self.samples {
+    if p.0 < rmin {
+      rmin = p.0
+    }
+    if p.0 > rmax {
+      rmax = p.0
+    }
+    if p.1 < gmin {
+      gmin = p.1
+    }
+    if p.1 > gmax {
+      gmax = p.1
+    }
+    if p.2 < bmin {
+      bmin = p.2
+    }
+    if p.2 > bmax {
+      bmax = p.2
+    }
+  }
+  let rr = rmax - rmin
+  let gr = gmax - gmin
+  let br = bmax - bmin
+  if rr >= gr && rr >= br {
+    (0, rr)
+  } else if gr >= br { (1, gr) } else { (2, br) }
+}
+
+///|
+fn ColorBox::average_color(self : ColorBox) -> @color.Color {
+  let n = self.samples.length()
+  if n == 0 {
+    return @color.Color::black()
+  }
+  let mut sr = 0
+  let mut sg = 0
+  let mut sb = 0
+  for p in self.samples {
+    sr += p.0
+    sg += p.1
+    sb += p.2
+  }
+  @color.Color::rgb(sr / n, sg / n, sb / n)
+}
+
+///|
+fn nearest_palette_index(
+  palette : Array[@color.Color],
+  r : Int32,
+  g : Int32,
+  b : Int32,
+  opaque_count : Int32,
+) -> Int32 {
+  let mut best = 0
+  let mut best_d = 0x7FFF_FFFF
+  for i in 0..<opaque_count {
+    let c = palette[i]
+    let dr = r - c.r.to_int()
+    let dg = g - c.g.to_int()
+    let db = b - c.b.to_int()
+    let d = dr * dr + dg * dg + db * db
+    if d < best_d {
+      best_d = d
+      best = i
+    }
+  }
+  best
+}
+
+///|
+/// Quantizes `img` to at most `max_colors` (clamped to `[2, 256]`) using Median-Cut
+/// with optional Floyd-Steinberg or Atkinson dithering.
+pub fn quantize_median_cut(
+  img : @core.Image,
+  max_colors~ : Int32 = 256,
+  dither~ : DitherMode = FloydSteinberg,
+) -> IndexedImage {
+  let src = img.to_rgba8()
+  let w = src.width
+  let h = src.height
+  let total = w * h
+  let limit = clamp_i32(max_colors, 2, 256)
+  let samples : Array[(Int32, Int32, Int32)] = []
+  let mut has_transparent = false
+  let step = if total > 16384 { total / 16384 } else { 1 }
+  let mut i = 0
+  while i < total {
+    let o = i * 4
+    let a = src.data[o + 3].to_int()
+    if a < 128 {
+      has_transparent = true
+    } else {
+      samples.push(
+        (
+          src.data[o].to_int(),
+          src.data[o + 1].to_int(),
+          src.data[o + 2].to_int(),
+        ),
+      )
+    }
+    i += step
+  }
+  if !has_transparent {
+    for k in 0..<total {
+      if src.data[k * 4 + 3].to_int() < 128 {
+        has_transparent = true
+        break
+      }
+    }
+  }
+  let opaque_limit = if has_transparent { limit - 1 } else { limit }
+  let boxes : Array[ColorBox] = []
+  if samples.is_empty() {
+    boxes.push(ColorBox::{ samples: [(0, 0, 0)], })
+  } else {
+    boxes.push(ColorBox::{ samples, })
+  }
+  while boxes.length() < opaque_limit {
+    let mut split_idx = -1
+    let mut best_range = 0
+    let mut best_chan = 0
+    for bi in 0..<boxes.length() {
+      if boxes[bi].samples.length() <= 1 {
+        continue
+      }
+      let (ch, rng) = boxes[bi].channel_range()
+      if rng > best_range {
+        best_range = rng
+        best_chan = ch
+        split_idx = bi
+      }
+    }
+    if split_idx < 0 || best_range <= 0 {
+      break
+    }
+    let bx = boxes[split_idx]
+    bx.samples.sort_by(
+      (a, b) => {
+        let va = if best_chan == 0 {
+          a.0
+        } else if best_chan == 1 { a.1 } else { a.2 }
+        let vb = if best_chan == 0 {
+          b.0
+        } else if best_chan == 1 { b.1 } else { b.2 }
+        va.compare(vb)
+      },
+    )
+    let mid = bx.samples.length() / 2
+    let left : Array[(Int32, Int32, Int32)] = []
+    let right : Array[(Int32, Int32, Int32)] = []
+    for k in 0..<bx.samples.length() {
+      if k < mid { left.push(bx.samples[k]) } else { right.push(bx.samples[k]) }
+    }
+    boxes[split_idx] = { samples: left, }
+    boxes.push({ samples: right, })
+  }
+  let palette : Array[@color.Color] = []
+  for bx in boxes {
+    palette.push(bx.average_color())
+  }
+  let opaque_count = palette.length()
+  let transparent_index : Int32? = if has_transparent {
+    let idx = palette.length()
+    palette.push(@color.Color::transparent())
+    Some(idx)
+  } else {
+    None
+  }
+  let indices = FixedArray::make(total, b'\x00')
+  let buf = FixedArray::make(total * 3, 0.0)
+  for k in 0..<total {
+    let o = k * 4
+    buf[k * 3] = src.data[o].to_int().to_double()
+    buf[k * 3 + 1] = src.data[o + 1].to_int().to_double()
+    buf[k * 3 + 2] = src.data[o + 2].to_int().to_double()
+  }
+  for y in 0..<h {
+    for x in 0..<w {
+      let k = y * w + x
+      if src.data[k * 4 + 3].to_int() < 128 {
+        if transparent_index is Some(ti) {
+          indices[k] = ti.to_byte()
+        }
+        continue
+      }
+      let r = clamp_f64(buf[k * 3], 0.0, 255.0).to_int()
+      let g = clamp_f64(buf[k * 3 + 1], 0.0, 255.0).to_int()
+      let b = clamp_f64(buf[k * 3 + 2], 0.0, 255.0).to_int()
+      let pi = nearest_palette_index(palette, r, g, b, opaque_count)
+      indices[k] = pi.to_byte()
+      let pc = palette[pi]
+      let er = (r - pc.r.to_int()).to_double()
+      let eg = (g - pc.g.to_int()).to_double()
+      let eb = (b - pc.b.to_int()).to_double()
+      apply_dither_error(dither, buf, w, h, x, y, er, eg, eb)
+    }
+  }
+  { width: w, height: h, palette, indices, transparent_index, }
+}
+
+///|
+/// Extracts a dominant vibrant `(hue_deg, chroma)` accent pair from an image
+/// in OKLCH space. Falls back to `(245.0, 0.14)` for monochrome images.
+pub fn extract_accent_oklch(img : @core.Image, palette~ : String = "tonal") -> (
+  Double,
+  Double,
+) {
+  let src = img.to_rgba8()
+  let total = src.width * src.height
+  if total <= 0 {
+    return (245.0, 0.14)
+  }
+  let step = if total > 4096 { total / 2048 } else { 1 }
+  let bins = FixedArray::make(36, 0.0)
+  let csum = FixedArray::make(36, 0.0)
+  let mut i = 0
+  while i < total {
+    let o = i * 4
+    let a = src.data[o + 3].to_int()
+    if a >= 180 {
+      let c = @color.Color::rgb(
+        src.data[o].to_int(),
+        src.data[o + 1].to_int(),
+        src.data[o + 2].to_int(),
+      )
+      let (l, ch, h) = c.to_oklch()
+      if ch >= 0.04 && l >= 0.18 && l <= 0.88 {
+        let mut deg = h
+        while deg < 0.0 {
+          deg += 360.0
+        }
+        while deg >= 360.0 {
+          deg -= 360.0
+        }
+        let b = clamp_i32((deg / 10.0).to_int(), 0, 35)
+        let weight = ch * (1.0 - (l - 0.55).abs())
+        bins[b] += weight
+        csum[b] += ch * weight
+      }
+    }
+    i += step
+  }
+  let mut best_bin = -1
+  let mut best_w = 0.0
+  for b in 0..<36 {
+    if bins[b] > best_w {
+      best_w = bins[b]
+      best_bin = b
+    }
+  }
+  if best_bin < 0 || best_w <= 1.0e-6 {
+    return (245.0, 0.14)
+  }
+  let base_hue = best_bin.to_double() * 10.0 + 5.0
+  let avg_chroma = csum[best_bin] / best_w
+  let scale = match palette.trim().to_lower() {
+    "vivid" | "vibrant" => 1.25
+    "muted" | "pastel" => 0.72
+    _ => 1.0
+  }
+  let chroma = clamp_f64(avg_chroma * scale, 0.08, 0.22)
+  (base_hue, chroma)
+}
+
+///|
+/// Extracts up to `count` representative colors from `img` using Median-Cut.
+pub fn extract_palette(
+  img : @core.Image,
+  count~ : Int32 = 6,
+) -> Array[@color.Color] {
+  let k = clamp_i32(count, 1, 64)
+  if k == 1 {
+    let idx = quantize_median_cut(img, max_colors=2, dither=.None)
+    return if idx.palette.is_empty() { [] } else { [idx.palette[0]] }
+  }
+  let idx = quantize_median_cut(img, max_colors=k, dither=.None)
+  let out : Array[@color.Color] = []
+  for i in 0..<idx.palette.length() {
+    if idx.transparent_index == Some(i) {
+      continue
+    }
+    out.push(idx.palette[i])
+  }
+  out
+}

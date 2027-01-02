@@ -1,0 +1,19 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/jpeg"
+
+import {
+  "graft-contrib/image/core",
+}
+
+// Values
+pub fn decode(Bytes) -> @core.Image raise @core.ImageError
+
+pub fn read_dimensions(Bytes) -> (Int32, Int32)?
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

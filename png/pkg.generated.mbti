@@ -1,0 +1,29 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/png"
+
+import {
+  "graft-contrib/image/core",
+}
+
+// Values
+pub fn decode(Bytes) -> @core.Image raise @core.ImageError
+
+pub fn decode_local(Bytes) -> @core.Image raise @core.ImageError
+
+pub fn decode_png_rgba(Bytes) -> (Int32, Int32, Bytes) raise @core.ImageError
+
+pub fn decode_png_rgba_local(Bytes) -> (Int32, Int32, Bytes) raise @core.ImageError
+
+pub fn encode(@core.Image, compress? : Bool) -> Bytes
+
+pub fn encode_rgba(Int32, Int32, Bytes, compress? : Bool) -> Bytes
+
+pub fn read_dimensions(Bytes) -> (Int32, Int32)?
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

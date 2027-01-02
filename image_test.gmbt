@@ -1,0 +1,438 @@
+///|
+fn make_test_image(w : Int32, h : Int32) -> @image.Image {
+  let out = FixedArray::make(w * h * 4, b'\xFF')
+  for y in 0..<h {
+    for x in 0..<w {
+      let off = (y * w + x) * 4
+      out[off] = (x * 255 / (if w > 1 { w - 1 } else { 1 })).to_byte()
+      out[off + 1] = (y * 255 / (if h > 1 { h - 1 } else { 1 })).to_byte()
+      out[off + 2] = ((x + y) * 127 /
+        (if w + h > 2 { w + h - 2 } else { 1 })).to_byte()
+      out[off + 3] = b'\xFF'
+    }
+  }
+  { width: w, height: h, format: Rgba8, data: Bytes::from_array(out), }
+}
+
+///|
+fn abs_diff(a : Int32, b : Int32) -> Int32 {
+  if a >= b { a - b } else { b - a }
+}
+
+///|
+test "detect_format recognizes PNG, JPEG, QOI, PPM, WebP, SVG, and Unknown" {
+  let cases : Array[#(bytes : Bytes, expected : @image.ImageFormat)] = [
+    #(bytes = b"\x89PNG\r\n\x1a\nxxxx", expected = @image.ImageFormat::Png),
+    #(bytes = b"\xff\xd8\xff\xe0", expected = @image.ImageFormat::Jpeg),
+    #(bytes = b"qoifxxxx", expected = @image.ImageFormat::Qoi),
+    #(bytes = b"P6\n2 2\n255\n", expected = @image.ImageFormat::Ppm),
+    #(bytes = b"RIFF\x00\x00\x00\x00WEBP", expected = @image.ImageFormat::Webp),
+    #(
+      bytes = b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+      expected = @image.ImageFormat::Svg,
+    ),
+    #(bytes = b"nope", expected = @image.ImageFormat::Unknown),
+  ]
+  for c in cases {
+    assert_eq(@image.detect_format(c.bytes), c.expected)
+  }
+}
+
+///|
+test "PNG, QOI, and PPM P6 round-trip losslessly and read_dimensions matches" {
+  let img = make_test_image(12, 9)
+
+  // PNG
+  let png_bytes = @image.encode(img, Png)
+  assert_eq(@image.decode_dimensions(png_bytes), Some((12, 9)))
+  let png_dec = @image.decode(png_bytes)
+  assert_eq(png_dec.width, 12)
+  assert_eq(png_dec.height, 9)
+  assert_eq(png_dec.data, img.data)
+  let png_local = @image.decode_local(png_bytes)
+  assert_eq(png_local.width, 12)
+  assert_eq(png_local.height, 9)
+  assert_eq(png_local.data, img.data)
+
+  // Larger compressed PNG matches decode and decode_local bit-for-bit
+  let big = make_test_image(96, 64)
+  let big_png = @image.encode(big, Png)
+  assert_eq(@image.decode_local(big_png).data, @image.decode(big_png).data)
+  assert_eq(@image.decode_local(big_png).data, big.data)
+
+  // QOI (covers run, index, diff, luma, rgb, rgba opcodes)
+  let qoi_bytes = @image.encode(img, Qoi)
+  assert_eq(@image.decode_dimensions(qoi_bytes), Some((12, 9)))
+  let qoi_dec = @image.decode(qoi_bytes)
+  assert_eq(qoi_dec.data, img.data)
+
+  // PPM P6
+  let ppm_bytes = @image.encode(img, Ppm)
+  assert_eq(@image.decode_dimensions(ppm_bytes), Some((12, 9)))
+  let ppm_dec = @image.decode(ppm_bytes)
+  assert_eq(ppm_dec.data, img.data)
+}
+
+///|
+test "JPEG decoder handles baseline color, progressive gradient, and grayscale" {
+  let base_jpg : Bytes = b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x02\x01\x01\x01\x01\x01\x02\x01\x01\x01\x02\x02\x02\x02\x02\x04\x03\x02\x02\x02\x02\x05\x04\x04\x03\x04\x06\x05\x06\x06\x06\x05\x06\x06\x06\x07\x09\x08\x06\x07\x09\x07\x06\x06\x08\x0b\x08\x09\x0a\x0a\x0a\x0a\x0a\x06\x08\x0b\x0c\x0b\x0a\x0c\x09\x0a\x0a\x0a\xff\xdb\x00\x43\x01\x02\x02\x02\x02\x02\x02\x05\x03\x03\x05\x0a\x07\x06\x07\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\xff\xc0\x00\x11\x08\x00\x08\x00\x08\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xc4\x00\x15\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x09\xff\xc4\x00\x14\x11\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00\x39\x8e\x6a\x68\xff\xd9"
+  let prog_jpg : Bytes = b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x03\x02\x02\x03\x02\x02\x03\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\x0a\x07\x07\x06\x08\x0c\x0a\x0c\x0c\x0b\x0a\x0b\x0b\x0d\x0e\x12\x10\x0d\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xdb\x00\x43\x01\x03\x04\x04\x05\x04\x05\x09\x05\x05\x09\x14\x0d\x0b\x0d\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\x14\xff\xc2\x00\x11\x08\x00\x10\x00\x10\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x16\x00\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x06\xff\xc4\x00\x17\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x05\x07\xff\xda\x00\x0c\x03\x01\x00\x02\x10\x03\x10\x00\x00\x01\x99\x61\x80\x37\x1c\x52\xfc\x7f\xff\xc4\x00\x15\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\xff\xda\x00\x08\x01\x01\x00\x01\x05\x02\x8d\x1a\x34\x6f\xff\xc4\x00\x15\x11\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\xff\xda\x00\x08\x01\x03\x01\x01\x3f\x01\x89\x12\x24\x4f\xff\xc4\x00\x16\x11\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x15\x61\xff\xda\x00\x08\x01\x02\x01\x01\x3f\x01\x6f\x46\xf4\x6f\x46\xf4\xff\xc4\x00\x16\x10\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x31\x00\x10\xff\xda\x00\x08\x01\x01\x00\x06\x3f\x02\x23\x7f\xff\xc4\x00\x16\x10\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x71\x10\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x21\xc0\x84\x3f\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x00\x10\x03\xff\x00\xff\xc4\x00\x15\x11\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x71\xff\xda\x00\x08\x01\x03\x01\x01\x3f\x10\x94\xa5\x2f\xff\xc4\x00\x14\x11\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x20\xff\xda\x00\x08\x01\x02\x01\x01\x3f\x10\x00\x1f\xff\xc4\x00\x18\x10\x00\x02\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x11\x71\x91\xf0\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x10\xd2\x34\x89\x68\x96\x8f\xff\xd9"
+  let gray_jpg : Bytes = b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x03\x02\x02\x03\x02\x02\x03\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\x0a\x07\x07\x06\x08\x0c\x0a\x0c\x0c\x0b\x0a\x0b\x0b\x0d\x0e\x12\x10\x0d\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x11\x00\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x3f\xff\xd9"
+
+  // Baseline #c8321e -> (200, 50, 30)
+  assert_eq(@image.decode_dimensions(base_jpg), Some((8, 8)))
+  let bimg = @image.decode(base_jpg)
+  assert_eq(bimg.width, 8)
+  assert_eq(bimg.height, 8)
+  let bp = bimg.pixel_rgba(4, 4)
+  assert_true(abs_diff(bp.r.to_int(), 200) <= 6)
+  assert_true(abs_diff(bp.g.to_int(), 50) <= 6)
+  assert_true(abs_diff(bp.b.to_int(), 30) <= 6)
+
+  // Progressive gradient #2266dd (top) -> #eeaa22 (bottom)
+  assert_eq(@image.decode_dimensions(prog_jpg), Some((16, 16)))
+  let pimg = @image.decode(prog_jpg)
+  assert_eq(pimg.width, 16)
+  assert_eq(pimg.height, 16)
+  let top = pimg.pixel_rgba(8, 0)
+  let bot = pimg.pixel_rgba(8, 15)
+  assert_true(top.b.to_int() > top.r.to_int())
+  assert_true(bot.r.to_int() > bot.b.to_int())
+
+  // Grayscale #808080 -> (128, 128, 128)
+  assert_eq(@image.decode_dimensions(gray_jpg), Some((8, 8)))
+  let gimg = @image.decode(gray_jpg)
+  let gp = gimg.pixel_rgba(2, 2)
+  assert_true(abs_diff(gp.r.to_int(), 128) <= 6)
+  assert_eq(gp.r, gp.g)
+  assert_eq(gp.g, gp.b)
+}
+
+///|
+test "ops resize, fit, quantize, and OKLCH palette extraction" {
+  let img = make_test_image(20, 10)
+  let filters : Array[@image.ResizeFilter] = [
+    Nearest,
+    Bilinear,
+    Area,
+    CatmullRom,
+    Lanczos3,
+  ]
+  for f in filters {
+    let out = @ops.resize(img, 8, 4, filter=f)
+    assert_eq(out.width, 8)
+    assert_eq(out.height, 4)
+  }
+  let contained = @ops.fit(img, 10, 10, mode=Contain)
+  assert_eq(contained.width, 10)
+  assert_eq(contained.height, 5)
+  let covered = @ops.fit(img, 10, 10, mode=Cover)
+  assert_eq(covered.width, 10)
+  assert_eq(covered.height, 10)
+
+  let q = @ops.quantize_median_cut(img, max_colors=8, dither=FloydSteinberg)
+  assert_true(q.palette.length() <= 8)
+  assert_eq(q.indices.length(), 200)
+
+  let pal_len = @ops.extract_palette(img, count=4).length()
+  assert_true(pal_len >= 1 && pal_len <= 4)
+
+  let (hue, chroma) = @ops.extract_accent_oklch(img)
+  assert_true(hue >= 0.0 && hue <= 360.0)
+  assert_true(chroma > 0.0)
+
+  let _ = @ops.blur(img, 1.0)
+  let _ = @ops.pixelate(img, 2)
+  let _ = @ops.grayscale(img)
+  let _ = @ops.sepia(img, 0.5)
+  let _ = @ops.vignette(img, 0.5)
+  let _ = @ops.brightness_contrast(img, brightness=1.1, contrast=1.05)
+}
+
+///|
+test "normalize_shm_to_bgra converts XB24 with y_invert" {
+  let raw : Bytes = b"\x0A\x14\x1E\x00\x28\x32\x3C\x00\x46\x50\x5A\x00\x01\x02\x03\x00"
+  let out = @image.normalize_shm_to_bgra(
+    raw,
+    width=2,
+    height=2,
+    stride=8,
+    fourcc=0x3432_4258U,
+    y_invert=true,
+  )
+  assert_eq(out.length(), 16)
+  assert_eq(out[0], b'\x5A')
+  assert_eq(out[1], b'\x50')
+  assert_eq(out[2], b'\x46')
+  assert_eq(out[3], b'\xFF')
+
+  let ar24 = @image.normalize_shm_to_bgra(
+    b"\x01\x02\x03\x04",
+    width=1,
+    height=1,
+    stride=4,
+    fourcc=0U,
+  )
+  assert_eq(ar24, b"\x01\x02\x03\x04")
+  let xr24 = @image.normalize_shm_to_bgra(
+    b"\x01\x02\x03\x04",
+    width=1,
+    height=1,
+    stride=4,
+    fourcc=1U,
+  )
+  assert_eq(xr24, b"\x01\x02\x03\xFF")
+  let ab24 = @image.normalize_shm_to_bgra(
+    b"\x01\x02\x03\x7F",
+    width=1,
+    height=1,
+    stride=4,
+    fourcc=0x3432_4241U,
+  )
+  assert_eq(ab24, b"\x03\x02\x01\x7F")
+  assert_eq(
+    @image.normalize_shm_to_bgra(
+      b"\x01\x02\x03\x04",
+      width=0,
+      height=1,
+      stride=4,
+      fourcc=0U,
+    ),
+    b"",
+  )
+  assert_eq(
+    @image.normalize_shm_to_bgra(
+      b"\x01\x02\x03\x04",
+      width=2,
+      height=1,
+      stride=4,
+      fourcc=0U,
+    ),
+    b"",
+  )
+}
+
+///|
+test "core pixel format conversions and error validation" {
+  let bad_dim = try {
+    let _ = @core.Image::new(0, 4, Rgba8, b"")
+    false
+  } catch {
+    @core.ImageError::InvalidDimensions(_) => true
+    _ => false
+  }
+  assert_true(bad_dim)
+
+  let bad_len = try {
+    let _ = @core.Image::new(2, 2, Rgba8, b"\x00\x01\x02")
+    false
+  } catch {
+    @core.ImageError::CorruptData(_) => true
+    _ => false
+  }
+  assert_true(bad_len)
+
+  let raw : Bytes = b"\xC8\x64\x32\x80\x00\xFF\x80\x00"
+  let img = @core.Image::new(2, 1, Rgba8, raw)
+  let bgra = img.to_bgra8()
+  assert_eq(bgra.format, @core.PixelFormat::Bgra8)
+  assert_eq(bgra.data[0], b'\x32')
+  assert_eq(bgra.data[2], b'\xC8')
+  assert_eq(bgra.to_rgba8().data, raw)
+
+  let rgb = img.to_rgb8()
+  assert_eq(rgb.format, @core.PixelFormat::Rgb8)
+  assert_eq(rgb.data.length(), 6)
+  assert_eq(rgb.pixel_rgba(0, 0).a, b'\xFF')
+
+  let premul = img.to_premul_rgba8()
+  assert_eq(premul.format, @core.PixelFormat::PremulRgba8)
+  assert_eq(premul.data[4], b'\x00')
+  assert_eq(premul.data[5], b'\x00')
+  assert_eq(premul.data[7], b'\x00')
+  let back = premul.to_rgba8()
+  assert_true(abs_diff(back.data[0].to_int(), 200) <= 2)
+  assert_true(abs_diff(back.data[1].to_int(), 100) <= 2)
+
+  let luma = @core.Image::new(2, 1, Luma8, b"\x40\xC0")
+  assert_eq(luma.pixel_rgba(0, 0).r, b'\x40')
+  assert_eq(luma.pixel_rgba(1, 0).b, b'\xC0')
+  assert_eq(luma.pixel_rgba(-1, 0).a, b'\x00')
+  assert_eq(luma.pixel_rgba(2, 0).a, b'\x00')
+}
+
+///|
+test "PNG stored mode, corrupt CRC rejection, QOI alpha, and Atkinson dithering" {
+  let img = make_test_image(16, 12)
+  let stored_png = @png.encode(img, compress=false)
+  assert_eq(@image.decode(stored_png).data, img.data)
+  assert_eq(@image.decode_local(stored_png).data, img.data)
+
+  let corrupted = FixedArray::makei(
+    stored_png.length(),
+    fn(i) {
+      if i == stored_png.length() - 20 {
+        (stored_png[i].to_int() ^ 0xFF).to_byte()
+      } else {
+        stored_png[i]
+      }
+    },
+  )
+  let crc_failed = try {
+    let _ = @image.decode(Bytes::from_array(corrupted))
+    false
+  } catch {
+    @core.ImageError::CorruptData(_) => true
+    _ => false
+  }
+  assert_true(crc_failed)
+
+  let trans_buf = FixedArray::make(8 * 8 * 4, b'\xFF')
+  for i in 0..<64 {
+    let o = i * 4
+    trans_buf[o] = (i * 4 % 256).to_byte()
+    trans_buf[o + 1] = ((63 - i) * 4 % 256).to_byte()
+    trans_buf[o + 2] = b'\x80'
+    trans_buf[o + 3] = if i % 7 == 0 { b'\x00' } else { b'\xFF' }
+  }
+  let timg = @core.Image::new(8, 8, Rgba8, Bytes::from_array(trans_buf))
+  let qa = @ops.quantize_median_cut(timg, max_colors=6, dither=Atkinson)
+  assert_true(qa.transparent_index is Some(_))
+  assert_true(qa.palette.length() <= 6)
+
+  let qoi_alpha = @image.encode(timg, Qoi)
+  assert_eq(@image.decode(qoi_alpha).data, timg.data)
+
+  let mono = @core.Image::new(4, 4, Luma8, Bytes::make(16, b'\x80'))
+  assert_eq(@ops.extract_accent_oklch(mono), (245.0, 0.14))
+  let _ = @ops.extract_accent_oklch(img, palette="vivid")
+  let _ = @ops.extract_accent_oklch(img, palette="muted")
+}
+
+///|
+fn crc32_test(data : Array[Byte]) -> UInt32 {
+  let mut crc : UInt32 = 0xFFFF_FFFFU
+  for b in data {
+    crc = crc ^ b.to_int().reinterpret_as_uint()
+    for _ in 0..<8 {
+      let lsb = crc & 1U
+      crc = crc >> 1
+      if lsb != 0U {
+        crc = crc ^ 0xEDB8_8320U
+      }
+    }
+  }
+  crc ^ 0xFFFF_FFFFU
+}
+
+///|
+fn push_be32_test(out : Array[Byte], v : UInt32) -> Unit {
+  out.push(((v >> 24) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 16) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push((v & 0xFFU).reinterpret_as_int().to_byte())
+}
+
+///|
+fn push_png_chunk_test(
+  out : Array[Byte],
+  tag : Bytes,
+  payload : Bytes,
+) -> Unit {
+  push_be32_test(out, payload.length().reinterpret_as_uint())
+  let crc_in : Array[Byte] = []
+  for b in tag {
+    out.push(b)
+    crc_in.push(b)
+  }
+  for b in payload {
+    out.push(b)
+    crc_in.push(b)
+  }
+  push_be32_test(out, crc32_test(crc_in))
+}
+
+///|
+fn expect_invalid_header(data : Bytes) -> Bool {
+  try {
+    let _ = @image.decode(data)
+    false
+  } catch {
+    @core.ImageError::InvalidHeader(_) => true
+    _ => false
+  }
+}
+
+///|
+fn expect_corrupt_data(data : Bytes) -> Bool {
+  try {
+    let _ = @image.decode(data)
+    false
+  } catch {
+    @core.ImageError::CorruptData(_) => true
+    _ => false
+  }
+}
+
+///|
+test "crafted codec overflow and OOB regression tests (PPM, PNG, JPEG)" {
+  // PPM P6 token overflow & product overflow (65536x65536, 1073741824x1)
+  let ppm_cases : Array[Bytes] = [
+    b"P6\n999999999999 1\n255\n",
+    b"P6\n65536 65536\n255\n",
+    b"P6\n1073741824 1\n255\n",
+  ]
+  for c in ppm_cases {
+    assert_true(expect_invalid_header(c))
+  }
+
+  // PNG chunk_len = 0x7FFF_FFFF overflow + 40_000_000x1 16-bit RGBA row_bytes overflow
+  let png_big_chunk : Bytes = b"\x89PNG\r\n\x1a\n\x7f\xff\xff\xffIHDR\x00\x00\x00\x01"
+  assert_true(expect_corrupt_data(png_big_chunk))
+
+  let png_row_ov : Array[Byte] = [
+    b'\x89',
+    b'\x50',
+    b'\x4E',
+    b'\x47',
+    b'\x0D',
+    b'\x0A',
+    b'\x1A',
+    b'\x0A',
+  ]
+  // 40_000_000 (0x0262_5A00) x 1, bit_depth=16, color_type=6 (RGBA)
+  push_png_chunk_test(
+    png_row_ov,
+    b"IHDR",
+    b"\x02\x62\x5a\x00\x00\x00\x00\x01\x10\x06\x00\x00\x00",
+  )
+  // Valid zlib stream decompressing to 1 byte (0x00)
+  push_png_chunk_test(
+    png_row_ov,
+    b"IDAT",
+    b"\x78\x9c\x63\x00\x00\x00\x01\x00\x01",
+  )
+  push_png_chunk_test(png_row_ov, b"IEND", b"")
+  assert_true(expect_corrupt_data(Bytes::from_array(png_row_ov)))
+
+  // JPEG SOS OOB & validation (truncated at ns, ns=0, tbls=0xFF, ss>se, se>63, ss>63)
+  let jpg_hdr : Bytes = b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x02\x01\x01\x01\x01\x01\x02\x01\x01\x01\x02\x02\x02\x02\x02\x04\x03\x02\x02\x02\x02\x05\x04\x04\x03\x04\x06\x05\x06\x06\x06\x05\x06\x06\x06\x07\x09\x08\x06\x07\x09\x07\x06\x06\x08\x0b\x08\x09\x0a\x0a\x0a\x0a\x0a\x06\x08\x0b\x0c\x0b\x0a\x0c\x09\x0a\x0a\x0a\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x11\x00\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  let sos_tails : Array[Bytes] = [
+    b"\xff\xda\x00\x02\xff\xd9",
+    b"\xff\xda\x00\x06\x00\x00\x3f\x00\xff\xd9",
+    b"\xff\xda\x00\x08\x01\x01\xff\x00\x3f\x00\xff\xd9",
+    b"\xff\xda\x00\x08\x01\x01\x00\x05\x02\x00\xff\xd9",
+    b"\xff\xda\x00\x08\x01\x01\x00\x00\x40\x00\xff\xd9",
+    b"\xff\xda\x00\x08\x01\x01\x00\x40\x40\x00\xff\xd9",
+  ]
+  for tail in sos_tails {
+    let combined : Array[Byte] = []
+    for b in jpg_hdr {
+      combined.push(b)
+    }
+    for b in tail {
+      combined.push(b)
+    }
+    assert_true(expect_corrupt_data(Bytes::from_array(combined)))
+  }
+}

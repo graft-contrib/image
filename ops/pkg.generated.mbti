@@ -1,0 +1,72 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/ops"
+
+import {
+  "graft-contrib/color",
+  "graft-contrib/image/core",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn blur(@core.Image, Double) -> @core.Image
+
+pub fn brightness_contrast(@core.Image, brightness? : Double, contrast? : Double) -> @core.Image
+
+pub fn crop(@core.Image, Int32, Int32, Int32, Int32) -> @core.Image
+
+pub fn extract_accent_oklch(@core.Image, palette? : String) -> (Double, Double)
+
+pub fn extract_palette(@core.Image, count? : Int32) -> Array[@color.Color]
+
+pub fn fit(@core.Image, Int32, Int32, mode? : FitMode, filter? : ResizeFilter) -> @core.Image
+
+pub fn grayscale(@core.Image) -> @core.Image
+
+pub fn pixelate(@core.Image, Int32) -> @core.Image
+
+pub fn quantize_median_cut(@core.Image, max_colors? : Int32, dither? : DitherMode) -> IndexedImage
+
+pub fn resize(@core.Image, Int32, Int32, filter? : ResizeFilter) -> @core.Image
+
+pub fn sepia(@core.Image, Double) -> @core.Image
+
+pub fn vignette(@core.Image, Double) -> @core.Image
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum DitherMode {
+  None
+  FloydSteinberg
+  Atkinson
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FitMode {
+  Exact
+  Contain
+  Cover
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct IndexedImage {
+  width : Int32
+  height : Int32
+  palette : Array[@color.Color]
+  indices : FixedArray[Byte]
+  transparent_index : Int32?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ResizeFilter {
+  Nearest
+  Bilinear
+  Area
+  CatmullRom
+  Lanczos3
+}
+
+// Type aliases
+
+// Traits

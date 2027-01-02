@@ -1,0 +1,65 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/image/core"
+
+import {
+  "graft-contrib/color",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn detect_format(Bytes) -> ImageFormat
+
+pub fn normalize_shm_to_bgra(Bytes, width~ : Int32, height~ : Int32, stride~ : Int32, fourcc~ : UInt32, y_invert? : Bool) -> Bytes
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror ImageError {
+  InvalidHeader(String)
+  Unsupported(String)
+  CorruptData(String)
+  InvalidDimensions(String)
+}
+pub fn ImageError::corrupt_data(String) -> Self
+pub fn ImageError::invalid_dimensions(String) -> Self
+pub fn ImageError::invalid_header(String) -> Self
+pub fn ImageError::unsupported(String) -> Self
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct Image {
+  width : Int32
+  height : Int32
+  format : PixelFormat
+  data : Bytes
+}
+pub fn Image::new(Int32, Int32, PixelFormat, Bytes) -> Self raise ImageError
+pub fn Image::pixel_rgba(Self, Int32, Int32) -> @color.Color
+pub fn Image::to_bgra8(Self) -> Self
+pub fn Image::to_premul_rgba8(Self) -> Self
+pub fn Image::to_rgb8(Self) -> Self
+pub fn Image::to_rgba8(Self) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ImageFormat {
+  Png
+  Jpeg
+  Qoi
+  Ppm
+  Webp
+  Svg
+  Unknown
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PixelFormat {
+  Rgba8
+  Rgb8
+  Bgra8
+  Luma8
+  PremulRgba8
+}
+pub fn PixelFormat::bytes_per_pixel(Self) -> Int32
+
+// Type aliases
+
+// Traits

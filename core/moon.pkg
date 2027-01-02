@@ -1,0 +1,5 @@
+import {
+  "graft-contrib/color",
+}
+
+pkgtype(kind: "library")
